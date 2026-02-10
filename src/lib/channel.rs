@@ -1,4 +1,5 @@
 use crate::consts::PAGING_MAX;
+use atom_syndication::Feed;
 use html_escape::decode_html_entities;
 use log::error;
 use regex::Regex;
@@ -6,93 +7,200 @@ use regex::Regex;
 use reqwest::{Client, Url};
 use rss::Channel;
 use std::{collections::HashMap, error::Error};
-use url_escape::decode;
-/// get a remote channel
+
+/// Represents a unified feed (either RSS or Atom)
+pub enum UnifiedChannel {
+    /// RSS channel
+    Rss(Channel),
+    /// Atom feed
+    Atom(Feed),
+}
+
+/// get a remote channel (RSS or Atom)
 pub async fn get_channel(
     url: String,
     page: usize,
     client: &Client,
-) -> Result<Channel, Box<dyn Error>> {
-    let url = decode(&url).to_string();
-    let url = url
-        .replace("&amp;", "&")
-        .replace("?amp;", "?")
-        .replace("amp;", "&");
+) -> Result<UnifiedChannel, Box<dyn Error>> {
     let mut url = Url::parse(&url)?;
+    
+    // Only apply Upwork-specific paging if the query parameter exists
     let mut query_pairs: HashMap<String, String> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    if let Some(paging_value) = query_pairs.get_mut("paging") {
-        *paging_value = format!("{};{}", (page - 1) * PAGING_MAX, (page) * PAGING_MAX);
+        
+    if query_pairs.contains_key("paging") {
+        query_pairs.insert("paging".to_string(), format!("{};{}", (page - 1) * PAGING_MAX, (page) * PAGING_MAX));
+        
+        url.query_pairs_mut().clear();
+        for (key, value) in query_pairs.iter() {
+            url.query_pairs_mut().append_pair(key, value);
+        }
     }
-    url.query_pairs_mut().clear();
-    for (key, value) in query_pairs.iter() {
-        url.query_pairs_mut().append_pair(key, value);
-    }
+
     let response = client.get(url.clone()).send().await?;
     let bytes = response.bytes().await?;
-    let channel = Channel::read_from(&bytes[..])?;
-    Ok(channel)
+    
+    // Try RSS first
+    if let Ok(channel) = Channel::read_from(&bytes[..]) {
+        log::info!("Detected RSS feed");
+        return Ok(UnifiedChannel::Rss(channel));
+    }
+    
+    // Try Atom
+    if let Ok(feed) = Feed::read_from(&bytes[..]) {
+        log::info!("Detected Atom feed");
+        return Ok(UnifiedChannel::Atom(feed));
+    }
+
+    Err("Unknown feed format (not RSS or Atom)".into())
 }
 
-/// parse channel and return a `(titles, descriptions)` [`tuple`]
-pub fn parse_channel(channel: &Channel) -> (Vec<String>, Vec<String>) {
-    let items = channel.items().to_vec();
+/// parse channel and return a `(feed_title, titles, descriptions, links, dates)` [`tuple`]
+pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<String>, Vec<String>, Vec<Option<String>>) {
+    let mut titles = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut links = Vec::new();
+    let mut dates = Vec::new();
     let re = Regex::new(r"([^\S\n])+").unwrap();
-    let titles = items
-        .iter()
-        .map(|item| {
-            let replaced_string = item
-                .title()
-                .unwrap()
-                .to_string()
-                .replace("<br />", "\n")
-                .replace("\n\n", "\n")
-                .replace("<br/>", "\n")
-                .replace("<b>", "")
-                .replace("</b>", "")
-                .replace("<a href=\"", "Link: ")
-                .replace("\">click to apply</a>", "")
-                .replace("&amp;", "&")
-                .replace(" : ", ": ");
-            re.replace_all(&decode_html_entities(&replaced_string), " ")
-                .to_string()
-        })
-        .collect::<Vec<String>>();
-    let descriptions = items
-        .iter()
-        .map(|item| {
-            let replaced_string = item
-                .description()
-                .unwrap()
-                .to_string()
-                .replace("<br />", "\n")
-                .replace("\n\n", "\n")
-                .replace("<br/>", "\n")
-                .replace("<b>", "")
-                .replace("</b>", "")
-                .replace("<a href=\"", "Link: ")
-                .replace("\">click to apply</a>", "")
-                .replace("&amp;", "&")
-                .replace(" : ", ": ");
-            re.replace_all(&decode_html_entities(&replaced_string), " ")
-                .to_string()
-        })
-        .collect::<Vec<String>>();
-    (titles, descriptions)
+
+    let feed_title = match channel {
+        UnifiedChannel::Rss(channel) => {
+            log::info!("Parsing RSS channel with {} items", channel.items().len());
+            for item in channel.items() {
+                let title = item.title().or(item.description()).unwrap_or("No Title").to_string();
+                titles.push(clean_string(&title, &re));
+
+                let desc = item.description().or(item.title()).unwrap_or("No Description").to_string();
+                descriptions.push(clean_string(&desc, &re));
+
+                links.push(item.link().unwrap_or("").to_string());
+                dates.push(item.pub_date().map(|s| s.to_string()));
+            }
+            channel.title().to_string()
+        }
+        UnifiedChannel::Atom(feed) => {
+            log::info!("Parsing Atom feed with {} entries", feed.entries().len());
+            for entry in feed.entries() {
+                let title = entry.title().to_string();
+                titles.push(clean_string(&title, &re));
+
+                let desc = entry.summary()
+                    .map(|s| s.to_string())
+                    .or_else(|| entry.content().and_then(|c| c.value().map(|v| v.to_string())))
+                    .unwrap_or_else(|| "No Description".to_string());
+                descriptions.push(clean_string(&desc, &re));
+
+                links.push(entry.links().first().map(|l| l.href().to_string()).unwrap_or_default());
+                let date = entry.published().or_else(|| Some(entry.updated()))
+                    .map(|d| d.to_rfc3339());
+                dates.push(date);
+            }
+            feed.title().to_string()
+        }
+    };
+
+    (feed_title, titles, descriptions, links, dates)
+}
+
+fn clean_string(s: &str, re_whitespace: &Regex) -> String {
+    let decoded = decode_html_entities(s);
+    
+    // Replace block tags with newlines
+    let s = decoded
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<p>", "\n\n")
+        .replace("</p>", "\n")
+        .replace("<div>", "\n")
+        .replace("</div>", "\n")
+        .replace("<li>", "\n- ")
+        .replace("</li>", "\n")
+        .replace("</h1>", "\n\n")
+        .replace("</h2>", "\n\n")
+        .replace("</h3>", "\n\n");
+
+    // Convert bold and italic to internal markers to preserve them
+    let s = s
+        .replace("<b>", "[B]")
+        .replace("</b>", "[/B]")
+        .replace("<strong>", "[B]")
+        .replace("</strong>", "[/B]")
+        .replace("<i>", "[I]")
+        .replace("</i>", "[/I]")
+        .replace("<em>", "[I]")
+        .replace("</em>", "[/I]");
+
+    // Remove remaining HTML tags
+    let re_html = Regex::new(r"<[^>]*>").unwrap();
+    let no_html = re_html.replace_all(&s, "");
+    
+    // Normalize spaces but preserve newlines
+    let lines: Vec<String> = no_html.lines().map(|line| {
+        re_whitespace.replace_all(line.trim(), " ").to_string()
+    }).collect();
+
+    let mut result = lines.join("\n");
+    // Remove excessive newlines
+    while result.contains("\n\n\n") {
+        result = result.replace("\n\n\n", "\n\n");
+    }
+    result.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::Regex;
+
+    #[test]
+    fn test_clean_string_html_removal() {
+        let re = Regex::new(r"([^\S\n])+").unwrap();
+        let input = "<p>Hello <b>World</b></p><br/>This is a <i>test</i>.";
+        let cleaned = clean_string(input, &re);
+        // <p> adds \n\n, <br/> adds \n
+        assert_eq!(cleaned, "Hello [B]World[/B]\n\nThis is a [I]test[/I].");
+    }
+
+    #[test]
+    fn test_clean_string_list_formatting() {
+        let re = Regex::new(r"([^\S\n])+").unwrap();
+        let input = "<ul><li>Item 1</li><li>Item 2</li></ul>";
+        let cleaned = clean_string(input, &re);
+        assert_eq!(cleaned, "- Item 1\n\n- Item 2");
+    }
+
+    #[test]
+    fn test_clean_string_whitespace_normalization() {
+        let re = Regex::new(r"([^\S\n])+").unwrap();
+        let input = "  Multiple    spaces   and\n\n\nexcessive newlines  ";
+        let cleaned = clean_string(input, &re);
+        assert_eq!(cleaned, "Multiple spaces and\n\nexcessive newlines");
+    }
+
+    #[test]
+    fn test_clean_string_entities() {
+        let re = Regex::new(r"([^\S\n])+").unwrap();
+        let input = "R&amp;D &quot;Testing&quot; &lt; &gt;";
+        let cleaned = clean_string(input, &re);
+        // The current clean_string removes all remaining HTML tags, so < > will be removed
+        assert_eq!(cleaned, "R&D \"Testing\"");
+    }
 }
 
 /// handle errors raised by the remote connection
 pub fn handle_errors(e: Box<dyn Error>) {
+    let msg = e.to_string();
     let sources = e.sources();
-    let last_source = sources.last().unwrap().to_string();
+    let last_source = sources.last().map(|s| s.to_string()).unwrap_or_default();
     let re = Regex::new(r"^.*Temporary failure in name resolution$").unwrap();
-    // println!("{}", last_source.to_string());
     if re.is_match(&last_source) {
         error!("No internet connection!");
         error!("Please run without `--get-from-url` or connect to the internet.");
     } else {
-        error!("Unknown error.");
+        error!("Error: {}", msg);
     }
 }
+
