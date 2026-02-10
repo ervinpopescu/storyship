@@ -4,14 +4,19 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct Args {
-    /// URL to get RSS from
-    #[arg(short, long)]
-    pub get_from_url: bool,
+    /// URL(s) to get RSS from. If provided without a value, it will try to use the link from the local file.
+    #[arg(short, long, num_args = 0..)]
+    pub get_from_url: Option<Vec<String>>,
 
     /// File to get RSS from
     #[arg(short, long)]
-    pub file: String,
-    /// Number of pages provided to the RSS feed
+    pub file: Option<String>,
+
+    /// Path to configuration file
     #[arg(short, long)]
-    pub pages: Option<usize>,
+    pub config: Option<String>,
+
+    /// Number of pages to fetch (specifically for Upwork feeds)
+    #[arg(short, long)]
+    pub upwork_pages: Option<usize>,
 }
