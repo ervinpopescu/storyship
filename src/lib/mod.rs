@@ -37,3 +37,6 @@ pub mod ui;
 
 /// handles key and mouse events
 pub mod update;
+
+/// handles application configuration
+pub mod config;
