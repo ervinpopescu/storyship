@@ -94,7 +94,7 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             match app.active_pane {
                 ActivePane::Feeds => {
-                    let total_feeds = app.urls.len() + 1; // +1 for "All"
+                    let total_feeds = app.feed_titles.len() + 1; // +1 for "All"
                     app.selected_feed = (app.selected_feed + 1) % total_feeds;
                     app.feed_list_state.select(Some(app.selected_feed));
                     app.update_filter();
@@ -106,7 +106,7 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             match app.active_pane {
                 ActivePane::Feeds => {
-                    let total_feeds = app.urls.len() + 1;
+                    let total_feeds = app.feed_titles.len() + 1;
                     if app.selected_feed == 0 {
                         app.selected_feed = total_feeds - 1;
                     } else {
@@ -230,9 +230,9 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 
                 app.active_pane = ActivePane::Feeds;
                 let list_top = feeds_chunk.top() + 1;
-                if mouse_event.row >= list_top {
-                    let clicked_row = (mouse_event.row - list_top) as usize;
-                    if clicked_row < app.urls.len() + 1 {
+                if mouse_event.row >= list_top && mouse_event.row < feeds_chunk.bottom().saturating_sub(1) {
+                    let clicked_row = app.feed_list_state.offset() + (mouse_event.row - list_top) as usize;
+                    if clicked_row < app.feed_titles.len() + 1 {
                         app.selected_feed = clicked_row;
                         app.feed_list_state.select(Some(app.selected_feed));
                         app.update_filter();
@@ -258,15 +258,14 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 
                 app.active_pane = ActivePane::Items;
                 let list_top = items_chunk.top() + 1;
-                if mouse_event.row >= list_top {
-                    let clicked_row = (mouse_event.row - list_top) as usize;
+                if mouse_event.row >= list_top && mouse_event.row < items_chunk.bottom().saturating_sub(1) {
+                    let clicked_row = app.list_state.offset() + (mouse_event.row - list_top) as usize;
                     if clicked_row < app.filtered_indices.len() {
                         app.index = clicked_row;
                         app.list_state.select(Some(app.index));
                         app.scroll_offset = 0;
                     }
                 }
-                return;
             }
         }
         MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
@@ -286,5 +285,29 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
             app.dragging_border = None;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn test_feed_navigation_uses_feed_titles_count() {
+        let mut app = App::new(
+            vec!["Item 1".into()],
+            vec!["Desc 1".into()],
+            vec!["Link 1".into()],
+            vec![None],
+            vec![0],
+            vec!["Local Feed".into()],
+            AppConfig::default(),
+        );
+        app.active_pane = ActivePane::Feeds;
+        update_on_key(&mut app, KeyEvent::from(KeyCode::Char('j')), 24);
+        assert_eq!(app.selected_feed, 1);
+        update_on_key(&mut app, KeyEvent::from(KeyCode::Char('k')), 24);
+        assert_eq!(app.selected_feed, 0);
     }
 }

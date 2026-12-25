@@ -150,6 +150,23 @@ fn clean_string(s: &str, re_whitespace: &Regex) -> String {
     result.trim().to_string()
 }
 
+/// handle errors raised by the remote connection
+pub fn handle_errors(e: Box<dyn Error>) {
+    let msg = e.to_string();
+    let mut current: &dyn Error = e.as_ref();
+    while let Some(source) = current.source() {
+        current = source;
+    }
+    let last_source = current.to_string();
+    let re = Regex::new(r"^.*Temporary failure in name resolution$").unwrap();
+    if re.is_match(&last_source) {
+        error!("No internet connection!");
+        error!("Please run without `--get-from-url` or connect to the internet.");
+    } else {
+        error!("Error: {}", msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,19 +205,32 @@ mod tests {
         // The current clean_string removes all remaining HTML tags, so < > will be removed
         assert_eq!(cleaned, "R&D \"Testing\"");
     }
-}
 
-/// handle errors raised by the remote connection
-pub fn handle_errors(e: Box<dyn Error>) {
-    let msg = e.to_string();
-    let sources = e.sources();
-    let last_source = sources.last().map(|s| s.to_string()).unwrap_or_default();
-    let re = Regex::new(r"^.*Temporary failure in name resolution$").unwrap();
-    if re.is_match(&last_source) {
-        error!("No internet connection!");
-        error!("Please run without `--get-from-url` or connect to the internet.");
-    } else {
-        error!("Error: {}", msg);
+    #[test]
+    fn test_handle_errors_nested_source() {
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Temporary failure in name resolution")
+            }
+        }
+        impl Error for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "request failed")
+            }
+        }
+        impl Error for Outer {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        handle_errors(Box::new(Outer(Inner)));
     }
 }
 

@@ -11,6 +11,60 @@ fn parse_color(color_str: &str) -> Color {
     Color::from_str(color_str).unwrap_or(Color::White)
 }
 
+fn highlight_query<'a>(text: &str, query: &str, base_style: Style) -> Vec<Span<'a>> {
+    if query.is_empty() {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+
+    let mut lower = String::with_capacity(text.len());
+    let mut byte_map = Vec::with_capacity(text.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            while byte_map.len() < lower.len() {
+                byte_map.push(orig_idx);
+            }
+        }
+    }
+    byte_map.push(text.len());
+
+    let mut spans = Vec::new();
+    let mut last_lower = 0;
+    let mut last_orig = 0;
+    while let Some(pos) = lower[last_lower..].find(query) {
+        let start = last_lower + pos;
+        let end = start + query.len();
+        if byte_map[start] < last_orig && byte_map[end] <= last_orig {
+            last_lower = end;
+            continue;
+        }
+        let orig_start = byte_map[start].max(last_orig);
+        let mut orig_end = byte_map[end].max(orig_start);
+        if orig_end == orig_start {
+            if let Some(ch) = text[orig_start..].chars().next() {
+                orig_end = orig_start + ch.len_utf8();
+            }
+        }
+
+        if orig_start > last_orig {
+            spans.push(Span::styled(text[last_orig..orig_start].to_string(), base_style));
+        }
+        if orig_end > orig_start {
+            spans.push(Span::styled(
+                text[orig_start..orig_end].to_string(),
+                base_style.fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        last_lower = end;
+        last_orig = orig_end;
+    }
+
+    if last_orig < text.len() {
+        spans.push(Span::styled(text[last_orig..].to_string(), base_style));
+    }
+    spans
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -133,34 +187,11 @@ pub fn render(app: &App, frame: &mut Frame<'_>) {
     frame.render_widget(input, search_chunk);
 
     // Items List (Search Results)
+    let query = app.input_string.to_lowercase();
     let list_items: Vec<ListItem> = app.filtered_indices.iter()
         .map(|&i| {
             let title = &app.items[i].0;
-            let mut spans = Vec::new();
-            
-            let query = app.input_string.to_lowercase();
-            if query.is_empty() {
-                spans.push(Span::raw(title.clone()));
-            } else {
-                let title_lower = title.to_lowercase();
-                let mut last_pos = 0;
-                while let Some(pos) = title_lower[last_pos..].find(&query) {
-                    let start = last_pos + pos;
-                    let end = start + query.len();
-                    
-                    if start > last_pos {
-                        spans.push(Span::raw(title[last_pos..start].to_string()));
-                    }
-                    spans.push(Span::styled(
-                        title[start..end].to_string(),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                    ));
-                    last_pos = end;
-                }
-                if last_pos < title.len() {
-                    spans.push(Span::raw(title[last_pos..].to_string()));
-                }
-            }
+            let spans = highlight_query(title, &query, Style::default());
 
             ListItem::new(Line::from(spans))
                 .style(Style::default().fg(Color::White))
@@ -209,40 +240,11 @@ pub fn render(app: &App, frame: &mut Frame<'_>) {
                 .padding(Padding::uniform(1));
             
             let mut highlighted_description = Vec::new();
-            let query = app.input_string.to_lowercase();
 
             for line in description_lines {
                 let mut spans = Vec::new();
                 for span in &line.spans {
-                    if query.is_empty() {
-                        spans.push(span.clone());
-                    } else {
-                        let text = span.content.as_ref();
-                        let text_lower = text.to_lowercase();
-                        let mut last_pos = 0;
-                        while let Some(pos) = text_lower[last_pos..].find(&query) {
-                            let start = last_pos + pos;
-                            let end = start + query.len();
-
-                            if start > last_pos {
-                                spans.push(Span::styled(
-                                    text[last_pos..start].to_string(),
-                                    span.style,
-                                ));
-                            }
-                            spans.push(Span::styled(
-                                text[start..end].to_string(),
-                                span.style.fg(Color::Red).add_modifier(Modifier::BOLD),
-                            ));
-                            last_pos = end;
-                        }
-                        if last_pos < text.len() {
-                            spans.push(Span::styled(
-                                text[last_pos..].to_string(),
-                                span.style,
-                            ));
-                        }
-                    }
+                    spans.extend(highlight_query(span.content.as_ref(), &query, span.style));
                 }
                 highlighted_description.push(Line::from(spans));
             }
@@ -326,5 +328,29 @@ pub fn render(app: &App, frame: &mut Frame<'_>) {
             .block(help_block)
             .wrap(Wrap { trim: true });
         frame.render_widget(help_para, area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_highlight_query_unicode_safe() {
+        let base = Style::default();
+        let spans = highlight_query("İstanbul ẞ Rust", "i", base);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "İstanbul ẞ Rust");
+        assert!(spans.iter().any(|s| s.style.fg == Some(Color::Red)));
+
+        let spans_sharp = highlight_query("Groẞe Straße", "ß", base);
+        let joined_sharp: String = spans_sharp.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined_sharp, "Groẞe Straße");
+        assert_eq!(spans_sharp.iter().filter(|s| s.style.fg == Some(Color::Red)).count(), 2);
+
+        let spans_multi = highlight_query("İİa", "i", base);
+        let joined_multi: String = spans_multi.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined_multi, "İİa");
+        assert_eq!(spans_multi.iter().filter(|s| s.style.fg == Some(Color::Red)).count(), 2);
     }
 }

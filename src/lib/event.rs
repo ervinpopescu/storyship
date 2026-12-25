@@ -43,21 +43,33 @@
 
                     if is_a_tty {
                         // In TTY, poll and read crossterm events
-                        if let Ok(true) = event::poll(timeout) {
-                            match event::read() {
+                        match event::poll(timeout) {
+                            Ok(true) => match event::read() {
                                 Ok(CrosstermEvent::Key(e)) => {
-                                    if e.kind == event::KeyEventKind::Press {
-                                        if sender.send(Event::Key(e)).is_err() { break; }
+                                    if e.kind == event::KeyEventKind::Press
+                                        && sender.send(Event::Key(e)).is_err()
+                                    {
+                                        break;
                                     }
                                 }
-                                Ok(CrosstermEvent::Mouse(e)) => { if sender.send(Event::Mouse(e)).is_err() { break; } }
-                                Ok(CrosstermEvent::Resize(w, h)) => { if sender.send(Event::Resize(w, h)).is_err() { break; } }
-                                Err(_) => { break; } // Handle read error
+                                Ok(CrosstermEvent::Mouse(e)) => {
+                                    if sender.send(Event::Mouse(e)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(CrosstermEvent::Resize(w, h)) => {
+                                    if sender.send(Event::Resize(w, h)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                                 _ => {}
-                            }
-                        } else if let Err(_) = event::poll(timeout) {
-                            break; // Handle poll error
+                            },
+                            Ok(false) => {}
+                            Err(_) => break,
                         }
+                    } else {
+                        tokio::time::sleep(timeout).await;
                     }
 
                     // Send tick event regardless of TTY or other events

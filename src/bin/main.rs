@@ -3,6 +3,7 @@ extern crate log;
 
 use anyhow::Result;
 use clap::Parser;
+use is_terminal_polyfill::IsTerminal;
 use reqwest::Client;
 use rss::Channel;
 use std::{fs::File, io::BufReader};
@@ -138,8 +139,8 @@ async fn main() -> Result<()> {
         return Err(anyhow::anyhow!("No RSS items found. Check the URL or your internet connection."));
     }
 
-    // Only start the terminal if not running a test
-    if std::env::var("CARGO_BIN_NAME").is_ok() {
+    // Only start the terminal if running interactively (not piped / test harness)
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
         start_terminal(&mut app).await?;
     } else {
         // If running as a test, just exit after fetching

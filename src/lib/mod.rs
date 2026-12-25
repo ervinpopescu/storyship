@@ -1,7 +1,6 @@
 //! [RSS](https://www.rssboard.org/rss-specification) reader for the terminal. Built using [ratatui](https://docs.rs/ratatui/latest/ratatui/) and
 //! [rss](https://docs.rs/rss/latest/rss/). Currently supports only [Upwork](https://upwork.com).
 
-#![feature(error_iter)]
 #![deny(missing_docs)]
 
 /// contains the `clap`-based [`Args`] struct
