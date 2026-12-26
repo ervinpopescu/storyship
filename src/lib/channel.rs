@@ -1,4 +1,5 @@
 use crate::consts::PAGING_MAX;
+use crate::sanitize::{sanitize_text, sanitize_url};
 use atom_syndication::Feed;
 use html_escape::decode_html_entities;
 use log::error;
@@ -70,21 +71,21 @@ pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<Stri
             log::info!("Parsing RSS channel with {} items", channel.items().len());
             for item in channel.items() {
                 let title = item.title().or(item.description()).unwrap_or("No Title").to_string();
-                titles.push(clean_string(&title, &re));
+                titles.push(clean_single_line(&title, &re));
 
                 let desc = item.description().or(item.title()).unwrap_or("No Description").to_string();
                 descriptions.push(clean_string(&desc, &re));
 
-                links.push(item.link().unwrap_or("").to_string());
+                links.push(item.link().and_then(sanitize_url).unwrap_or_default());
                 dates.push(item.pub_date().map(|s| s.to_string()));
             }
-            channel.title().to_string()
+            clean_single_line(channel.title(), &re)
         }
         UnifiedChannel::Atom(feed) => {
             log::info!("Parsing Atom feed with {} entries", feed.entries().len());
             for entry in feed.entries() {
                 let title = entry.title().to_string();
-                titles.push(clean_string(&title, &re));
+                titles.push(clean_single_line(&title, &re));
 
                 let desc = entry.summary()
                     .map(|s| s.to_string())
@@ -92,20 +93,34 @@ pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<Stri
                     .unwrap_or_else(|| "No Description".to_string());
                 descriptions.push(clean_string(&desc, &re));
 
-                links.push(entry.links().first().map(|l| l.href().to_string()).unwrap_or_default());
+                links.push(
+                    entry
+                        .links()
+                        .first()
+                        .and_then(|l| sanitize_url(l.href()))
+                        .unwrap_or_default(),
+                );
                 let date = entry.published().or_else(|| Some(entry.updated()))
                     .map(|d| d.to_rfc3339());
                 dates.push(date);
             }
-            feed.title().to_string()
+            clean_single_line(feed.title().as_str(), &re)
         }
     };
 
     (feed_title, titles, descriptions, links, dates)
 }
 
+fn clean_single_line(s: &str, re_whitespace: &Regex) -> String {
+    let cleaned = clean_string(s, re_whitespace);
+    let flat = sanitize_text(&cleaned, false);
+    re_whitespace.replace_all(flat.trim(), " ").to_string()
+}
+
 fn clean_string(s: &str, re_whitespace: &Regex) -> String {
     let decoded = decode_html_entities(s);
+    // Sanitize after entity decoding so numeric/named entities (e.g. &#27;) cannot smuggle escapes.
+    let decoded = sanitize_text(&decoded, true);
     
     // Replace block tags with newlines
     let s = decoded

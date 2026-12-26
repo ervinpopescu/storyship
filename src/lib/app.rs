@@ -365,11 +365,11 @@ impl<'a> App<'a> {
     /// Opens the link of the currently selected item in the default browser.
     pub fn open_link(&self) {
         if let Some(&real_index) = self.filtered_indices.get(self.index) {
-             if let Some((_, _, link, _)) = self.items.get(real_index) {
-                 if !link.is_empty() {
-                     let _ = webbrowser::open(link);
-                 }
-             }
+            if let Some((_, _, link, _)) = self.items.get(real_index) {
+                if let Some(safe_url) = crate::sanitize::sanitize_url(link) {
+                    let _ = webbrowser::open(&safe_url);
+                }
+            }
         }
     }
 

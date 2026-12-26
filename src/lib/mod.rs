@@ -39,3 +39,6 @@ pub mod update;
 
 /// handles application configuration
 pub mod config;
+
+/// sanitizes untrusted feed text and URLs before rendering or opening
+pub mod sanitize;
