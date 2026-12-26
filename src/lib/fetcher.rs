@@ -67,7 +67,7 @@ pub enum FetchEvent {
 
 enum FetchOutcome {
     Updated(FeedUpdate),
-    NotModified(i64),
+    NotModified,
     Error(i64, String),
 }
 
@@ -238,7 +238,7 @@ async fn fetch_one(
     let mut resp = req.send().await?;
     let status = resp.status();
     if status == StatusCode::NOT_MODIFIED {
-        return Ok(FetchOutcome::NotModified(target.id));
+        return Ok(FetchOutcome::NotModified);
     }
     if !status.is_success() {
         return Err(anyhow!("HTTP {status}"));
@@ -342,7 +342,7 @@ fn record_outcome(
     summary.completed += 1;
     match outcome {
         FetchOutcome::Updated(u) => batch.push(u),
-        FetchOutcome::NotModified(_) => summary.not_modified += 1,
+        FetchOutcome::NotModified => summary.not_modified += 1,
         FetchOutcome::Error(feed_id, msg) => {
             summary.errors += 1;
             batch.push(FeedUpdate {

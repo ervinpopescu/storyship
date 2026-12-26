@@ -1,8 +1,9 @@
-use crate::app::{App, ActivePane, DraggingBorder};
+use crate::app::{ActivePane, App, DraggingBorder};
 use arboard::Clipboard;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::prelude::{Constraint, Direction, Layout, Rect};
 
-/// update program on key input events
+/// Update program on key input events
 pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
     if app.show_help {
         app.show_help = false;
@@ -32,6 +33,12 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
         KeyCode::Char('r') => {
             app.refresh_requested = true;
         }
+        KeyCode::Char(' ') => {
+            app.toggle_current_read();
+        }
+        KeyCode::Char('A') => {
+            app.mark_active_feed_read();
+        }
         KeyCode::Char('/') => {
             app.input_mode = true;
         }
@@ -50,17 +57,9 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll_delay = app.auto_scroll_delay.saturating_add(1).min(100);
         }
         KeyCode::Char('y') => {
-            // Copy current item description to clipboard
-            if let Some(&real_index) = app.filtered_indices.get(app.index) {
-                if let Some((title, lines, _, _)) = app.items.get(real_index) {
-                    let mut content = format!("{}\n\n", title);
-                    for line in lines {
-                        content.push_str(&line.to_string());
-                        content.push('\n');
-                    }
-                    if let Ok(mut clipboard) = Clipboard::new() {
-                        let _ = clipboard.set_text(content);
-                    }
+            if let Some(content) = app.current_story_clipboard_text() {
+                if let Ok(mut clipboard) = Clipboard::new() {
+                    let _ = clipboard.set_text(content);
                 }
             }
         }
@@ -94,7 +93,7 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             match app.active_pane {
                 ActivePane::Feeds => {
-                    let total_feeds = app.feed_titles.len() + 1; // +1 for "All"
+                    let total_feeds = app.feed_count() + 1;
                     app.selected_feed = (app.selected_feed + 1) % total_feeds;
                     app.feed_list_state.select(Some(app.selected_feed));
                     app.update_filter();
@@ -106,7 +105,7 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             match app.active_pane {
                 ActivePane::Feeds => {
-                    let total_feeds = app.feed_titles.len() + 1;
+                    let total_feeds = app.feed_count() + 1;
                     if app.selected_feed == 0 {
                         app.selected_feed = total_feeds - 1;
                     } else {
@@ -133,9 +132,9 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
         }
         KeyCode::Char('l') => {
             if app.active_pane == ActivePane::Feeds {
-                app.feeds_width_percentage = app.feeds_width_percentage.saturating_add(1).min(40);
+                app.feeds_width_percentage = (app.feeds_width_percentage + 1).min(40);
             } else {
-                app.items_width_percentage = app.items_width_percentage.saturating_add(1).min(60);
+                app.items_width_percentage = (app.items_width_percentage + 1).min(60);
             }
         }
         KeyCode::Char('d') => {
@@ -146,93 +145,179 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             app.scroll_offset = app.scroll_offset.saturating_sub(1);
         }
-        KeyCode::Home => {
-            app.scroll_offset = 0;
-            app.index = 0;
-            app.list_state.select(Some(0));
+        KeyCode::Home | KeyCode::Char('g') => {
+            app.auto_scroll = false;
+            match app.active_pane {
+                ActivePane::Feeds => {
+                    app.selected_feed = 0;
+                    app.feed_list_state.select(Some(0));
+                    app.update_filter();
+                }
+                ActivePane::Items => app.select_index(0),
+            }
         }
-        KeyCode::End => {
-            app.scroll_offset = 0;
-            if !app.filtered_indices.is_empty() {
-                app.index = app.filtered_indices.len() - 1;
-                app.list_state.select(Some(app.index));
+        KeyCode::End | KeyCode::Char('G') => {
+            app.auto_scroll = false;
+            match app.active_pane {
+                ActivePane::Feeds => {
+                    app.selected_feed = app.feed_count();
+                    app.feed_list_state.select(Some(app.selected_feed));
+                    app.update_filter();
+                }
+                ActivePane::Items => {
+                    let count = app.visible_story_count();
+                    if count > 0 {
+                        app.select_index(count - 1);
+                    }
+                }
             }
         }
         _ => {}
     }
 }
 
-/// update program on mouse events
+/// Update program on mouse input events
 pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, height: u16) {
-    use ratatui::prelude::{Constraint, Direction, Layout, Rect};
+    if app.show_help {
+        if let MouseEventKind::Down(_) = mouse_event.kind {
+            app.show_help = false;
+        }
+        return;
+    }
 
     match mouse_event.kind {
-        MouseEventKind::ScrollUp => {
-            app.scroll_offset = app.scroll_offset.saturating_sub(1);
-        }
         MouseEventKind::ScrollDown => {
-            app.scroll_offset = app.scroll_offset.saturating_add(1);
-        }
-        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            app.auto_scroll = false;
             let size = Rect::new(0, 0, width, height);
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3), // Title
-                    Constraint::Min(0),    // Content
-                    Constraint::Length(1), // Status Bar
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
                 ])
                 .split(size);
-
-            let content_chunk = chunks[1];
             let content_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Percentage(app.feeds_width_percentage), // Feeds
-                    Constraint::Percentage(app.items_width_percentage), // Items + Search
-                    Constraint::Percentage(100 - app.feeds_width_percentage - app.items_width_percentage), // Detail
+                    Constraint::Percentage(app.feeds_width_percentage),
+                    Constraint::Percentage(app.items_width_percentage),
+                    Constraint::Percentage(
+                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
+                    ),
                 ])
-                .split(content_chunk);
+                .split(chunks[1]);
+
+            if mouse_event.column < content_chunks[0].right() {
+                let total_feeds = app.feed_count() + 1;
+                app.selected_feed = (app.selected_feed + 1) % total_feeds;
+                app.feed_list_state.select(Some(app.selected_feed));
+                app.update_filter();
+            } else if mouse_event.column < content_chunks[1].right() {
+                app.increment_index();
+            } else {
+                app.scroll_offset = app.scroll_offset.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            app.auto_scroll = false;
+            let size = Rect::new(0, 0, width, height);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .split(size);
+            let content_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(app.feeds_width_percentage),
+                    Constraint::Percentage(app.items_width_percentage),
+                    Constraint::Percentage(
+                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
+                    ),
+                ])
+                .split(chunks[1]);
+
+            if mouse_event.column < content_chunks[0].right() {
+                let total_feeds = app.feed_count() + 1;
+                if app.selected_feed == 0 {
+                    app.selected_feed = total_feeds - 1;
+                } else {
+                    app.selected_feed -= 1;
+                }
+                app.feed_list_state.select(Some(app.selected_feed));
+                app.update_filter();
+            } else if mouse_event.column < content_chunks[1].right() {
+                app.decrement_index();
+            } else {
+                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+            }
+        }
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            app.auto_scroll = false;
+            let size = Rect::new(0, 0, width, height);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .split(size);
+
+            let content_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(app.feeds_width_percentage),
+                    Constraint::Percentage(app.items_width_percentage),
+                    Constraint::Percentage(
+                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
+                    ),
+                ])
+                .split(chunks[1]);
 
             let feeds_chunk = content_chunks[0];
             let middle_container_chunk = content_chunks[1];
-            
-            // Check for border clicks
+
             let border1_x = feeds_chunk.right();
             let border2_x = middle_container_chunk.right();
 
-            if mouse_event.column >= border1_x.saturating_sub(1) && mouse_event.column <= border1_x.saturating_add(1) {
+            if mouse_event.column >= border1_x.saturating_sub(1)
+                && mouse_event.column <= border1_x.saturating_add(1)
+            {
                 app.dragging_border = Some(DraggingBorder::FeedsItems);
                 return;
             }
-            if mouse_event.column >= border2_x.saturating_sub(1) && mouse_event.column <= border2_x.saturating_add(1) {
+            if mouse_event.column >= border2_x.saturating_sub(1)
+                && mouse_event.column <= border2_x.saturating_add(1)
+            {
                 app.dragging_border = Some(DraggingBorder::ItemsDetail);
                 return;
             }
 
-            // Sub-divide middle container
             let middle_chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3), // Search
-                    Constraint::Min(0),    // Items
-                ])
+                .constraints([Constraint::Length(3), Constraint::Min(0)])
                 .split(middle_container_chunk);
-            
+
             let search_chunk = middle_chunks[0];
             let items_chunk = middle_chunks[1];
 
-            // Check if click is inside Feeds
-            if mouse_event.column >= feeds_chunk.left() && 
-               mouse_event.column < feeds_chunk.right() &&
-               mouse_event.row >= feeds_chunk.top() &&
-               mouse_event.row < feeds_chunk.bottom() {
-                
+            if mouse_event.column >= feeds_chunk.left()
+                && mouse_event.column < feeds_chunk.right()
+                && mouse_event.row >= feeds_chunk.top()
+                && mouse_event.row < feeds_chunk.bottom()
+            {
                 app.active_pane = ActivePane::Feeds;
                 let list_top = feeds_chunk.top() + 1;
-                if mouse_event.row >= list_top && mouse_event.row < feeds_chunk.bottom().saturating_sub(1) {
-                    let clicked_row = app.feed_list_state.offset() + (mouse_event.row - list_top) as usize;
-                    if clicked_row < app.feed_titles.len() + 1 {
+                if mouse_event.row >= list_top
+                    && mouse_event.row < feeds_chunk.bottom().saturating_sub(1)
+                {
+                    let clicked_row = app.feed_scroll_offset + (mouse_event.row - list_top) as usize;
+                    if clicked_row < app.feed_count() + 1 {
                         app.selected_feed = clicked_row;
                         app.feed_list_state.select(Some(app.selected_feed));
                         app.update_filter();
@@ -241,29 +326,28 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 return;
             }
 
-            // Check if click is inside Search
-            if mouse_event.column >= search_chunk.left() && 
-               mouse_event.column < search_chunk.right() &&
-               mouse_event.row >= search_chunk.top() &&
-               mouse_event.row < search_chunk.bottom() {
+            if mouse_event.column >= search_chunk.left()
+                && mouse_event.column < search_chunk.right()
+                && mouse_event.row >= search_chunk.top()
+                && mouse_event.row < search_chunk.bottom()
+            {
                 app.input_mode = true;
                 return;
             }
 
-            // Check if click is inside Items
-            if mouse_event.column >= items_chunk.left() && 
-               mouse_event.column < items_chunk.right() &&
-               mouse_event.row >= items_chunk.top() &&
-               mouse_event.row < items_chunk.bottom() {
-                
+            if mouse_event.column >= items_chunk.left()
+                && mouse_event.column < items_chunk.right()
+                && mouse_event.row >= items_chunk.top()
+                && mouse_event.row < items_chunk.bottom()
+            {
                 app.active_pane = ActivePane::Items;
                 let list_top = items_chunk.top() + 1;
-                if mouse_event.row >= list_top && mouse_event.row < items_chunk.bottom().saturating_sub(1) {
-                    let clicked_row = app.list_state.offset() + (mouse_event.row - list_top) as usize;
-                    if clicked_row < app.filtered_indices.len() {
-                        app.index = clicked_row;
-                        app.list_state.select(Some(app.index));
-                        app.scroll_offset = 0;
+                if mouse_event.row >= list_top
+                    && mouse_event.row < items_chunk.bottom().saturating_sub(1)
+                {
+                    let clicked_row = app.item_scroll_offset + (mouse_event.row - list_top) as usize;
+                    if clicked_row < app.visible_story_count() {
+                        app.select_index(clicked_row);
                     }
                 }
             }
@@ -276,7 +360,9 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                         app.feeds_width_percentage = new_percentage.clamp(5, 40);
                     }
                     DraggingBorder::ItemsDetail => {
-                        app.items_width_percentage = new_percentage.saturating_sub(app.feeds_width_percentage).clamp(5, 60);
+                        app.items_width_percentage = new_percentage
+                            .saturating_sub(app.feeds_width_percentage)
+                            .clamp(5, 60);
                     }
                 }
             }

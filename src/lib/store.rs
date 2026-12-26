@@ -100,6 +100,7 @@ impl Store {
         }
         let conn = Connection::open(&path)
             .with_context(|| format!("open sqlite db {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -107,7 +108,6 @@ impl Store {
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -16000;
-            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS feeds (
                 id INTEGER PRIMARY KEY,
