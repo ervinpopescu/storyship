@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: parsed.stories,
             }])?;
@@ -130,13 +131,15 @@ async fn main() -> Result<()> {
                     summary.errors,
                     summary.commit_errors
                 );
-                if summary.commit_errors > 0 {
+                if summary.commit_errors > 0 || summary.errors > 0 {
                     return Err(anyhow::anyhow!(
-                        "Failed to commit {} feed update(s) to SQLite: {}",
+                        "Refresh failed ({} fetch error(s), {} commit error(s)){}",
+                        summary.errors,
                         summary.commit_errors,
                         summary
                             .commit_error_message
-                            .unwrap_or_else(|| "unknown database error".to_string())
+                            .map(|m| format!(": {m}"))
+                            .unwrap_or_default()
                     ));
                 }
             }

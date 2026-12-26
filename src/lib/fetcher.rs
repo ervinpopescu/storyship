@@ -1,12 +1,14 @@
 //! Parallel, bounded, conditional HTTP feed fetcher with redirect safety and batched SQLite writes.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use hyper::client::connect::dns::Name;
+use reqwest::dns::{Addrs, Resolve, Resolving};
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
@@ -78,13 +80,21 @@ pub enum FetchEvent {
 }
 
 enum FetchOutcome {
-    Updated(FeedUpdate),
+    Updated {
+        update: FeedUpdate,
+        partial_error: bool,
+    },
     NotModified {
         feed_id: i64,
+        generation: Option<i64>,
         etag: Option<String>,
         last_modified: Option<String>,
     },
-    Error(i64, String),
+    Error {
+        feed_id: i64,
+        generation: Option<i64>,
+        msg: String,
+    },
 }
 
 /// Target feed metadata needed for a conditional HTTP fetch.
@@ -151,6 +161,7 @@ fn is_loopback_host(host: &str) -> bool {
     let h = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
@@ -167,7 +178,8 @@ fn is_blocked_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
     }
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-    ip.is_private()
+    octets[0] == 0
+        || ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_broadcast()
@@ -199,8 +211,55 @@ fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
-/// Validates a redirect destination URL against SSRF rules.
-pub async fn validate_redirect_url(url: &Url, allow_loopback: bool) -> Result<()> {
+/// DNS resolver used directly by reqwest so the connector can only dial validated addresses
+/// (eliminates double-lookup / DNS-rebinding TOCTOU windows).
+pub struct SafeResolver {
+    allow_loopback: bool,
+}
+
+impl SafeResolver {
+    /// Creates a new [`SafeResolver`].
+    pub fn new(allow_loopback: bool) -> Self {
+        Self { allow_loopback }
+    }
+}
+
+impl Resolve for SafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            if !allow_loopback && is_loopback_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked loopback host {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no addresses resolved for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip(), allow_loopback) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("blocked private/internal IP {}", addr.ip()),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn validate_url_scheme_and_literal_ip(url: &Url, allow_loopback: bool) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(anyhow!("blocked redirect to non-HTTP(S) scheme"));
     }
@@ -215,6 +274,16 @@ pub async fn validate_redirect_url(url: &Url, allow_loopback: bool) -> Result<()
         if is_blocked_ip(ip, allow_loopback) {
             return Err(anyhow!("blocked redirect to private/internal IP {ip}"));
         }
+    }
+    Ok(())
+}
+
+/// Validates a redirect destination URL against SSRF rules.
+pub async fn validate_redirect_url(url: &Url, allow_loopback: bool) -> Result<()> {
+    validate_url_scheme_and_literal_ip(url, allow_loopback)?;
+    let host = url.host_str().unwrap();
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if clean_host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
     let port = url.port_or_known_default().unwrap_or(80);
@@ -255,6 +324,17 @@ pub async fn refresh_all(
     run_refresh(db_path, targets, config, None).await
 }
 
+fn build_client(config: &FetchConfig, allow_loopback: bool) -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SafeResolver::new(allow_loopback)))
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .pool_max_idle_per_host(config.max_per_host)
+        .user_agent("storyship/0.2")
+        .build()?)
+}
+
 async fn run_refresh(
     db_path: PathBuf,
     targets: Vec<FetchTarget>,
@@ -266,25 +346,51 @@ async fn run_refresh(
         return FetchSummary::default();
     }
 
-    let client = match Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(config.connect_timeout)
-        .timeout(config.request_timeout)
-        .pool_max_idle_per_host(config.max_per_host)
-        .user_agent("storyship/0.2")
-        .build()
+    // Allocate a monotonic generation per feed BEFORE issuing any HTTP requests so
+    // an older, delayed response from a concurrent refresh cannot undo a newer update.
+    let alloc_db = db_path.clone();
+    let feed_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+    let gens = match tokio::task::spawn_blocking(move || -> Result<HashMap<i64, i64>> {
+        let mut store = Store::open(&alloc_db)?;
+        store.allocate_refresh_gens(&feed_ids)
+    })
+    .await
     {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("failed to build HTTP client: {e}");
+        Ok(Ok(map)) => map,
+        Ok(Err(e)) => {
+            log::error!("failed to allocate refresh generations: {e}");
             return FetchSummary {
                 completed: total,
                 total,
-                errors: total,
+                commit_errors: total,
+                commit_error_message: Some(e.to_string()),
+                ..Default::default()
+            };
+        }
+        Err(e) => {
+            return FetchSummary {
+                completed: total,
+                total,
+                commit_errors: total,
+                commit_error_message: Some(format!("generation task failed: {e}")),
                 ..Default::default()
             };
         }
     };
+
+    let (public_client, loopback_client) =
+        match (build_client(&config, false), build_client(&config, true)) {
+            (Ok(p), Ok(l)) => (p, l),
+            (Err(e), _) | (_, Err(e)) => {
+                log::error!("failed to build HTTP client: {e}");
+                return FetchSummary {
+                    completed: total,
+                    total,
+                    errors: total,
+                    ..Default::default()
+                };
+            }
+        };
 
     let (outcome_tx, outcome_rx) = mpsc::channel::<FetchOutcome>(128);
 
@@ -298,7 +404,17 @@ async fn run_refresh(
 
     let mut handles = Vec::with_capacity(total);
     for target in targets {
-        let client = client.clone();
+        let parsed_url = Url::parse(&target.url).ok();
+        let allow_loopback = parsed_url
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .is_some_and(is_loopback_host);
+        let client = if allow_loopback {
+            loopback_client.clone()
+        } else {
+            public_client.clone()
+        };
+        let generation = gens.get(&target.id).copied();
         let global_sem = global_sem.clone();
         let host_sems = host_sems.clone();
         let tx = outcome_tx.clone();
@@ -308,8 +424,8 @@ async fn run_refresh(
         let upwork_pages = config.upwork_pages.max(DEFAULT_PAGES);
 
         handles.push(tokio::spawn(async move {
-            let host_key = Url::parse(&target.url)
-                .ok()
+            let host_key = parsed_url
+                .as_ref()
                 .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
                 .unwrap_or_else(|| "unknown".to_string());
 
@@ -332,13 +448,29 @@ async fn run_refresh(
             let deadline = Instant::now() + req_timeout;
             let outcome = match tokio::time::timeout(
                 req_timeout,
-                fetch_target(&client, &target, max_body_bytes, upwork_pages, deadline),
+                fetch_target(
+                    &client,
+                    &target,
+                    generation,
+                    allow_loopback,
+                    max_body_bytes,
+                    upwork_pages,
+                    deadline,
+                ),
             )
             .await
             {
                 Ok(Ok(o)) => o,
-                Ok(Err(e)) => FetchOutcome::Error(target.id, e.to_string()),
-                Err(_) => FetchOutcome::Error(target.id, "request timed out".to_string()),
+                Ok(Err(e)) => FetchOutcome::Error {
+                    feed_id: target.id,
+                    generation,
+                    msg: e.to_string(),
+                },
+                Err(_) => FetchOutcome::Error {
+                    feed_id: target.id,
+                    generation,
+                    msg: "request timed out".to_string(),
+                },
             };
             let _ = tx.send(outcome).await;
         }));
@@ -361,6 +493,8 @@ async fn run_refresh(
 async fn fetch_target(
     client: &Client,
     target: &FetchTarget,
+    generation: Option<i64>,
+    allow_loopback: bool,
     max_body_bytes: usize,
     upwork_pages: usize,
     deadline: Instant,
@@ -370,6 +504,8 @@ async fn fetch_target(
         return fetch_one(
             client,
             target.id,
+            generation,
+            allow_loopback,
             &urls[0],
             target.etag.as_deref(),
             target.last_modified.as_deref(),
@@ -383,12 +519,17 @@ async fn fetch_target(
     let mut feed_title = None;
     let mut etag = None;
     let mut last_modified = None;
+    let mut page1_replace_validators = false;
     let mut any_ok = false;
+    let mut any_truncated = false;
+    let mut first_error: Option<String> = None;
 
     for (idx, url) in urls.iter().enumerate() {
-        let outcome = fetch_one(
+        let res = fetch_one(
             client,
             target.id,
+            generation,
+            allow_loopback,
             url,
             if idx == 0 {
                 target.etag.as_deref()
@@ -403,53 +544,85 @@ async fn fetch_target(
             max_body_bytes,
             deadline,
         )
-        .await?;
-        match outcome {
-            FetchOutcome::Updated(mut u) => {
+        .await;
+        match res {
+            Ok(FetchOutcome::Updated {
+                update: mut u,
+                partial_error,
+            }) => {
                 any_ok = true;
                 if idx == 0 {
                     feed_title = u.title;
                     etag = u.etag;
                     last_modified = u.last_modified;
+                    page1_replace_validators = u.replace_validators;
+                }
+                if partial_error {
+                    any_truncated = true;
+                    if first_error.is_none() {
+                        first_error = u.error;
+                    }
                 }
                 merged_stories.append(&mut u.stories);
             }
-            FetchOutcome::NotModified {
+            Ok(FetchOutcome::NotModified {
                 etag: nm_etag,
                 last_modified: nm_lm,
                 ..
-            } => {
+            }) => {
                 any_ok = true;
                 if idx == 0 {
                     etag = nm_etag;
                     last_modified = nm_lm;
+                    page1_replace_validators = false;
                 }
             }
-            FetchOutcome::Error(_, e) if !any_ok && idx == 0 => {
-                return Err(anyhow!(e));
+            Ok(FetchOutcome::Error { msg, .. }) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("page {} failed: {msg}", idx + 1));
+                }
             }
-            FetchOutcome::Error(_, _) => break,
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("page {} failed: {e}", idx + 1));
+                }
+            }
         }
     }
 
     if !any_ok {
-        return Err(anyhow!("no pages fetched"));
+        return Err(anyhow!(
+            "{}",
+            first_error.unwrap_or_else(|| "no pages fetched".to_string())
+        ));
     }
 
-    Ok(FetchOutcome::Updated(FeedUpdate {
-        feed_id: target.id,
-        title: feed_title,
-        etag,
-        last_modified,
-        replace_validators: true,
-        error: None,
-        stories: merged_stories,
-    }))
+    let has_error = first_error.is_some() || any_truncated;
+    Ok(FetchOutcome::Updated {
+        update: FeedUpdate {
+            feed_id: target.id,
+            title: feed_title,
+            etag: if has_error { None } else { etag },
+            last_modified: if has_error { None } else { last_modified },
+            replace_validators: if has_error {
+                false
+            } else {
+                page1_replace_validators
+            },
+            generation,
+            error: first_error,
+            stories: merged_stories,
+        },
+        partial_error: has_error,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_one(
     client: &Client,
     feed_id: i64,
+    generation: Option<i64>,
+    allow_loopback: bool,
     raw_url: &str,
     init_etag: Option<&str>,
     init_last_modified: Option<&str>,
@@ -457,8 +630,8 @@ async fn fetch_one(
     deadline: Instant,
 ) -> Result<FetchOutcome> {
     let initial_url = Url::parse(raw_url)?;
+    validate_url_scheme_and_literal_ip(&initial_url, allow_loopback)?;
     let initial_origin = initial_url.origin();
-    let allow_loopback = initial_url.host_str().is_some_and(is_loopback_host);
 
     let mut current_url = initial_url;
     let mut send_validators = true;
@@ -499,7 +672,8 @@ async fn fetch_one(
                 let next_url = current_url
                     .join(loc.trim())
                     .map_err(|e| anyhow!("invalid redirect URL: {e}"))?;
-                validate_redirect_url(&next_url, allow_loopback).await?;
+                // Literal IPs bypass reqwest's Resolve trait; domain names are validated inside SafeResolver.
+                validate_url_scheme_and_literal_ip(&next_url, allow_loopback)?;
                 if next_url.origin() != initial_origin {
                     send_validators = false;
                 }
@@ -526,6 +700,7 @@ async fn fetch_one(
     if status == StatusCode::NOT_MODIFIED {
         return Ok(FetchOutcome::NotModified {
             feed_id,
+            generation,
             etag,
             last_modified,
         });
@@ -548,19 +723,28 @@ async fn fetch_one(
     })
     .await??;
 
-    Ok(FetchOutcome::Updated(FeedUpdate {
-        feed_id,
-        title: if parsed.title.is_empty() {
-            None
-        } else {
-            Some(parsed.title)
+    let truncated = parsed.truncated;
+    Ok(FetchOutcome::Updated {
+        update: FeedUpdate {
+            feed_id,
+            title: if parsed.title.is_empty() {
+                None
+            } else {
+                Some(parsed.title)
+            },
+            etag: if truncated { None } else { etag },
+            last_modified: if truncated { None } else { last_modified },
+            replace_validators: !truncated,
+            generation,
+            error: if truncated {
+                Some("feed exceeded parser limits (truncated)".to_string())
+            } else {
+                None
+            },
+            stories: parsed.stories,
         },
-        etag,
-        last_modified,
-        replace_validators: true,
-        error: None,
-        stories: parsed.stories,
-    }))
+        partial_error: truncated,
+    })
 }
 
 fn writer_loop(
@@ -628,9 +812,18 @@ fn commit_batch(store: &mut Store, batch: &[FeedUpdate], summary: &mut FetchSumm
 fn record_outcome(outcome: FetchOutcome, summary: &mut FetchSummary, batch: &mut Vec<FeedUpdate>) {
     summary.completed += 1;
     match outcome {
-        FetchOutcome::Updated(u) => batch.push(u),
+        FetchOutcome::Updated {
+            update,
+            partial_error,
+        } => {
+            if partial_error {
+                summary.errors += 1;
+            }
+            batch.push(update);
+        }
         FetchOutcome::NotModified {
             feed_id,
+            generation,
             etag,
             last_modified,
         } => {
@@ -642,11 +835,16 @@ fn record_outcome(outcome: FetchOutcome, summary: &mut FetchSummary, batch: &mut
                 etag,
                 last_modified,
                 replace_validators: false,
+                generation,
                 error: None,
                 stories: Vec::new(),
             });
         }
-        FetchOutcome::Error(feed_id, msg) => {
+        FetchOutcome::Error {
+            feed_id,
+            generation,
+            msg,
+        } => {
             summary.errors += 1;
             batch.push(FeedUpdate {
                 feed_id,
@@ -654,6 +852,7 @@ fn record_outcome(outcome: FetchOutcome, summary: &mut FetchSummary, batch: &mut
                 etag: None,
                 last_modified: None,
                 replace_validators: false,
+                generation,
                 error: Some(msg),
                 stories: Vec::new(),
             });
@@ -707,5 +906,40 @@ mod tests {
         assert!(validate_redirect_url(&lb, true).await.is_ok());
         let meta = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
         assert!(validate_redirect_url(&meta, true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn finding_03_safe_resolver_blocks_loopback_at_connector_layer() {
+        let resolver = SafeResolver::new(false);
+        let name: Name = "localhost".parse().unwrap();
+        assert!(
+            resolver.resolve(name).await.is_err(),
+            "SafeResolver(false) must reject localhost"
+        );
+        let trailing: Name = "localhost.".parse().unwrap();
+        assert!(
+            resolver.resolve(trailing).await.is_err(),
+            "SafeResolver(false) must reject trailing-dot localhost."
+        );
+        assert!(is_blocked_ip("0.1.2.3".parse().unwrap(), true));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let srv = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let client = build_client(&FetchConfig::default(), false).unwrap();
+        let res = client.get(format!("http://localhost:{port}/")).send().await;
+        assert!(res.is_err(), "public client must refuse localhost connect");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "server must receive zero connections"
+        );
+        srv.abort();
     }
 }
