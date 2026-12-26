@@ -10,6 +10,7 @@ use storyship::{
     app::App,
     args::Args,
     config::AppConfig,
+    consts::DEFAULT_PAGES,
     fetcher::{refresh_all, FetchConfig, FetchTarget},
     parser::parse_feed,
     store::{FeedUpdate, Store},
@@ -26,6 +27,10 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config = AppConfig::new(args.config.as_deref()).unwrap_or_default();
+    let upwork_pages = args
+        .upwork_pages
+        .unwrap_or(config.upwork_pages)
+        .max(DEFAULT_PAGES);
 
     let mut urls = Vec::new();
     if let Some(cli_urls) = args.get_from_url.clone() {
@@ -44,14 +49,12 @@ async fn main() -> Result<()> {
             reader.read_to_end(&mut buffer)?;
 
             let parsed = parse_feed(&buffer)?;
-            if let Some(first_link) = parsed.stories.iter().find_map(|s| {
-                if s.link.is_empty() {
-                    None
-                } else {
-                    Some(s.link.clone())
-                }
-            }) {
-                urls.push(first_link);
+            if !parsed.link.is_empty() {
+                urls.push(parsed.link);
+            } else {
+                return Err(anyhow::anyhow!(
+                    "Local feed file does not contain a valid HTTP(S) feed link."
+                ));
             }
         }
     }
@@ -80,8 +83,11 @@ async fn main() -> Result<()> {
             let bytes = std::fs::read(file_path)?;
             let parsed = parse_feed(&bytes)?;
             info!("Parsing local feed with {} items", parsed.stories.len());
-            let file_url = format!("file://{file_path}");
-            let feeds = store.ensure_feeds(&[file_url.clone()])?;
+            let canonical = std::fs::canonicalize(file_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| file_path.clone());
+            let file_url = format!("file://{canonical}");
+            let feeds = store.ensure_feeds(std::slice::from_ref(&file_url))?;
             let fid = feeds[0].id;
             store.apply_feed_updates(&[FeedUpdate {
                 feed_id: fid,
@@ -92,6 +98,7 @@ async fn main() -> Result<()> {
                 },
                 etag: None,
                 last_modified: None,
+                replace_validators: true,
                 error: None,
                 stories: parsed.stories,
             }])?;
@@ -101,20 +108,38 @@ async fn main() -> Result<()> {
 
     let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
-    // Headless reload mode (--reload) or non-TTY test harness: fetch in parallel and exit
+    // Headless reload mode (--reload) or non-TTY test harness
     if args.reload || !is_tty {
         if !urls.is_empty() && !urls[0].starts_with("file://") {
-            let feeds = store.ensure_feeds(&urls)?;
-            let targets: Vec<FetchTarget> = feeds.iter().map(FetchTarget::from).collect();
-            let summary = refresh_all(db_path.clone(), targets, FetchConfig::default()).await;
-            info!(
-                "Refresh complete: {}/{} feeds (+{} new, {} unchanged, {} errors)",
-                summary.completed,
-                summary.total,
-                summary.new_stories,
-                summary.not_modified,
-                summary.errors
-            );
+            if args.offline {
+                info!("Offline mode enabled, skipping remote refresh.");
+            } else {
+                let feeds = store.ensure_feeds(&urls)?;
+                let targets: Vec<FetchTarget> = feeds.iter().map(FetchTarget::from).collect();
+                let fetch_cfg = FetchConfig {
+                    upwork_pages,
+                    ..Default::default()
+                };
+                let summary = refresh_all(db_path.clone(), targets, fetch_cfg).await;
+                info!(
+                    "Refresh complete: {}/{} feeds (+{} new, {} unchanged, {} errors, {} commit errors)",
+                    summary.completed,
+                    summary.total,
+                    summary.new_stories,
+                    summary.not_modified,
+                    summary.errors,
+                    summary.commit_errors
+                );
+                if summary.commit_errors > 0 {
+                    return Err(anyhow::anyhow!(
+                        "Failed to commit {} feed update(s) to SQLite: {}",
+                        summary.commit_errors,
+                        summary
+                            .commit_error_message
+                            .unwrap_or_else(|| "unknown database error".to_string())
+                    ));
+                }
+            }
         }
         if !is_tty && !args.reload {
             info!("Running in test environment, skipping TUI start.");
@@ -125,6 +150,7 @@ async fn main() -> Result<()> {
     // Interactive TUI: open immediately from SQLite (< 50 ms) and refresh in background
     let is_local_only = urls.len() == 1 && urls[0].starts_with("file://");
     let mut app = App::from_store(store, urls, config, args.offline || is_local_only)?;
+    app.upwork_pages = upwork_pages;
     start_terminal(&mut app).await?;
 
     Ok(())

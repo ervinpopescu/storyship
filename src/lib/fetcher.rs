@@ -1,18 +1,23 @@
-//! Parallel, bounded, conditional HTTP feed fetcher with batched SQLite writes.
+//! Parallel, bounded, conditional HTTP feed fetcher with redirect safety and batched SQLite writes.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION};
+use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::parser::parse_feed;
+use crate::consts::{DEFAULT_PAGES, PAGING_MAX};
+use crate::parser::parse_feed_with_options;
 use crate::store::{FeedRecord, FeedUpdate, Store};
+
+const MAX_REDIRECTS: usize = 10;
 
 /// Limits and timeouts for background feed fetching.
 #[derive(Debug, Clone)]
@@ -23,10 +28,12 @@ pub struct FetchConfig {
     pub max_per_host: usize,
     /// TCP/TLS connect timeout per request.
     pub connect_timeout: Duration,
-    /// Total request timeout (headers + full body) so slow or dripping feeds cannot hang.
+    /// Total request timeout (redirects, headers, body, and parse) so slow feeds cannot hang.
     pub request_timeout: Duration,
     /// Maximum response size accepted for a single feed.
     pub max_body_bytes: usize,
+    /// Number of pages to fetch for Upwork-style `paging` URLs.
+    pub upwork_pages: usize,
 }
 
 impl Default for FetchConfig {
@@ -37,6 +44,7 @@ impl Default for FetchConfig {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(15),
             max_body_bytes: 16 * 1024 * 1024,
+            upwork_pages: DEFAULT_PAGES,
         }
     }
 }
@@ -48,18 +56,22 @@ pub struct FetchSummary {
     pub completed: usize,
     /// Total number of feeds scheduled.
     pub total: usize,
-    /// Newly inserted stories across all feeds.
+    /// Newly inserted or corrected stories across all feeds.
     pub new_stories: usize,
     /// Number of feeds that returned HTTP 304 Not Modified.
     pub not_modified: usize,
-    /// Number of feeds that failed (timeout, HTTP error, parse error, size limit).
+    /// Number of feeds that failed to fetch or parse.
     pub errors: usize,
+    /// Number of feed updates that failed to commit to SQLite.
+    pub commit_errors: usize,
+    /// Last SQLite commit error message, if any.
+    pub commit_error_message: Option<String>,
 }
 
 /// Progress notifications sent from the background fetcher to the TUI.
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
-    /// A batch of feed updates has been committed to SQLite.
+    /// A batch of feed updates has been committed (or failed to commit) to SQLite.
     BatchApplied(FetchSummary),
     /// All scheduled feeds have completed.
     Finished(FetchSummary),
@@ -67,7 +79,11 @@ pub enum FetchEvent {
 
 enum FetchOutcome {
     Updated(FeedUpdate),
-    NotModified,
+    NotModified {
+        feed_id: i64,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
     Error(i64, String),
 }
 
@@ -93,6 +109,127 @@ impl From<&FeedRecord> for FetchTarget {
             last_modified: f.last_modified.clone(),
         }
     }
+}
+
+/// Expands URLs containing a `paging` query parameter into `1..=pages` Upwork-style page URLs.
+pub fn paged_urls(raw_url: &str, pages: usize) -> Vec<String> {
+    let pages = pages.max(DEFAULT_PAGES);
+    if pages <= 1 {
+        return vec![raw_url.to_string()];
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return vec![raw_url.to_string()];
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !pairs.iter().any(|(k, _)| k == "paging") {
+        return vec![raw_url.to_string()];
+    }
+
+    let mut out = Vec::with_capacity(pages);
+    for page in 1..=pages {
+        let mut u = parsed.clone();
+        u.query_pairs_mut().clear();
+        for (k, v) in &pairs {
+            if k == "paging" {
+                u.query_pairs_mut().append_pair(
+                    k,
+                    &format!("{};{}", (page - 1) * PAGING_MAX, page * PAGING_MAX),
+                );
+            } else {
+                u.query_pairs_mut().append_pair(k, v);
+            }
+        }
+        out.push(u.into());
+    }
+    out
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    match h.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+}
+
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped, allow_loopback);
+            }
+            if allow_loopback && v6.is_loopback() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+/// Validates a redirect destination URL against SSRF rules.
+pub async fn validate_redirect_url(url: &Url, allow_loopback: bool) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(anyhow!("blocked redirect to non-HTTP(S) scheme"));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(anyhow!("blocked redirect without host"));
+    };
+    if !allow_loopback && is_loopback_host(host) {
+        return Err(anyhow!("blocked redirect to loopback host {host}"));
+    }
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_blocked_ip(ip, allow_loopback) {
+            return Err(anyhow!("blocked redirect to private/internal IP {ip}"));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| anyhow!("DNS lookup failed for redirect host {clean_host}: {e}"))?;
+    for addr in addrs {
+        if is_blocked_ip(addr.ip(), allow_loopback) {
+            return Err(anyhow!(
+                "blocked redirect to resolved private/internal IP {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Spawns a non-blocking background refresh that streams progress events on `events_tx`.
@@ -130,6 +267,7 @@ async fn run_refresh(
     }
 
     let client = match Client::builder()
+        .redirect(Policy::none())
         .connect_timeout(config.connect_timeout)
         .timeout(config.request_timeout)
         .pool_max_idle_per_host(config.max_per_host)
@@ -151,9 +289,8 @@ async fn run_refresh(
     let (outcome_tx, outcome_rx) = mpsc::channel::<FetchOutcome>(128);
 
     // Dedicated SQLite writer thread so DB writes are batched and never block tokio workers.
-    let writer_handle = tokio::task::spawn_blocking(move || {
-        writer_loop(db_path, total, outcome_rx, events_tx)
-    });
+    let writer_handle =
+        tokio::task::spawn_blocking(move || writer_loop(db_path, total, outcome_rx, events_tx));
 
     let global_sem = Arc::new(Semaphore::new(config.max_concurrent.max(1)));
     let host_sems: Arc<Mutex<HashMap<String, Arc<Semaphore>>>> =
@@ -168,18 +305,15 @@ async fn run_refresh(
         let max_per_host = config.max_per_host.max(1);
         let max_body_bytes = config.max_body_bytes;
         let req_timeout = config.request_timeout;
+        let upwork_pages = config.upwork_pages.max(DEFAULT_PAGES);
 
         handles.push(tokio::spawn(async move {
-            let _global_permit = match global_sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-
             let host_key = Url::parse(&target.url)
                 .ok()
                 .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
                 .unwrap_or_else(|| "unknown".to_string());
 
+            // Acquire per-host permit BEFORE global permit so one slow host cannot starve others.
             let host_sem = {
                 let mut map = host_sems.lock().await;
                 map.entry(host_key)
@@ -190,10 +324,15 @@ async fn run_refresh(
                 Ok(p) => p,
                 Err(_) => return,
             };
+            let _global_permit = match global_sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
 
+            let deadline = Instant::now() + req_timeout;
             let outcome = match tokio::time::timeout(
                 req_timeout,
-                fetch_one(&client, &target, max_body_bytes),
+                fetch_target(&client, &target, max_body_bytes, upwork_pages, deadline),
             )
             .await
             {
@@ -210,40 +349,169 @@ async fn run_refresh(
         let _ = h.await;
     }
 
-    writer_handle.await.unwrap_or_else(|_| FetchSummary {
+    writer_handle.await.unwrap_or_else(|e| FetchSummary {
         completed: total,
         total,
-        errors: total,
+        commit_errors: total,
+        commit_error_message: Some(format!("writer task failed: {e}")),
         ..Default::default()
     })
 }
 
-async fn fetch_one(
+async fn fetch_target(
     client: &Client,
     target: &FetchTarget,
     max_body_bytes: usize,
+    upwork_pages: usize,
+    deadline: Instant,
 ) -> Result<FetchOutcome> {
-    let mut req = client.get(&target.url);
-    if let Some(etag) = &target.etag {
-        if !etag.is_empty() {
-            req = req.header(IF_NONE_MATCH, etag);
-        }
+    let urls = paged_urls(&target.url, upwork_pages);
+    if urls.len() == 1 {
+        return fetch_one(
+            client,
+            target.id,
+            &urls[0],
+            target.etag.as_deref(),
+            target.last_modified.as_deref(),
+            max_body_bytes,
+            deadline,
+        )
+        .await;
     }
-    if let Some(lm) = &target.last_modified {
-        if !lm.is_empty() {
-            req = req.header(IF_MODIFIED_SINCE, lm);
+
+    let mut merged_stories = Vec::new();
+    let mut feed_title = None;
+    let mut etag = None;
+    let mut last_modified = None;
+    let mut any_ok = false;
+
+    for (idx, url) in urls.iter().enumerate() {
+        let outcome = fetch_one(
+            client,
+            target.id,
+            url,
+            if idx == 0 {
+                target.etag.as_deref()
+            } else {
+                None
+            },
+            if idx == 0 {
+                target.last_modified.as_deref()
+            } else {
+                None
+            },
+            max_body_bytes,
+            deadline,
+        )
+        .await?;
+        match outcome {
+            FetchOutcome::Updated(mut u) => {
+                any_ok = true;
+                if idx == 0 {
+                    feed_title = u.title;
+                    etag = u.etag;
+                    last_modified = u.last_modified;
+                }
+                merged_stories.append(&mut u.stories);
+            }
+            FetchOutcome::NotModified {
+                etag: nm_etag,
+                last_modified: nm_lm,
+                ..
+            } => {
+                any_ok = true;
+                if idx == 0 {
+                    etag = nm_etag;
+                    last_modified = nm_lm;
+                }
+            }
+            FetchOutcome::Error(_, e) if !any_ok && idx == 0 => {
+                return Err(anyhow!(e));
+            }
+            FetchOutcome::Error(_, _) => break,
         }
     }
 
-    let mut resp = req.send().await?;
+    if !any_ok {
+        return Err(anyhow!("no pages fetched"));
+    }
+
+    Ok(FetchOutcome::Updated(FeedUpdate {
+        feed_id: target.id,
+        title: feed_title,
+        etag,
+        last_modified,
+        replace_validators: true,
+        error: None,
+        stories: merged_stories,
+    }))
+}
+
+async fn fetch_one(
+    client: &Client,
+    feed_id: i64,
+    raw_url: &str,
+    init_etag: Option<&str>,
+    init_last_modified: Option<&str>,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<FetchOutcome> {
+    let initial_url = Url::parse(raw_url)?;
+    let initial_origin = initial_url.origin();
+    let allow_loopback = initial_url.host_str().is_some_and(is_loopback_host);
+
+    let mut current_url = initial_url;
+    let mut send_validators = true;
+
+    let mut resp = {
+        let mut hops = 0usize;
+        loop {
+            let mut req = client.get(current_url.clone());
+            if send_validators {
+                if let Some(etag) = init_etag {
+                    if !etag.is_empty() {
+                        req = req.header(IF_NONE_MATCH, etag);
+                    }
+                }
+                if let Some(lm) = init_last_modified {
+                    if !lm.is_empty() {
+                        req = req.header(IF_MODIFIED_SINCE, lm);
+                    }
+                }
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                if hops >= MAX_REDIRECTS {
+                    return Err(anyhow!("too many redirects"));
+                }
+                let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                    return Err(anyhow!("redirect {status} missing Location header"));
+                };
+                let next_url = current_url
+                    .join(loc.trim())
+                    .map_err(|e| anyhow!("invalid redirect URL: {e}"))?;
+                validate_redirect_url(&next_url, allow_loopback).await?;
+                if next_url.origin() != initial_origin {
+                    send_validators = false;
+                }
+                current_url = next_url;
+                hops += 1;
+                continue;
+            }
+            break resp;
+        }
+    };
+
     let status = resp.status();
-    if status == StatusCode::NOT_MODIFIED {
-        return Ok(FetchOutcome::NotModified);
-    }
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {status}"));
-    }
-
     let etag = resp
         .headers()
         .get(ETAG)
@@ -255,6 +523,17 @@ async fn fetch_one(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(FetchOutcome::NotModified {
+            feed_id,
+            etag,
+            last_modified,
+        });
+    }
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status}"));
+    }
+
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if body.len().saturating_add(chunk.len()) > max_body_bytes {
@@ -263,9 +542,14 @@ async fn fetch_one(
         body.extend_from_slice(&chunk);
     }
 
-    let parsed = tokio::task::spawn_blocking(move || parse_feed(&body)).await??;
+    let base_url = current_url.to_string();
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_feed_with_options(&body, Some(&base_url), Some(deadline))
+    })
+    .await??;
+
     Ok(FetchOutcome::Updated(FeedUpdate {
-        feed_id: target.id,
+        feed_id,
         title: if parsed.title.is_empty() {
             None
         } else {
@@ -273,6 +557,7 @@ async fn fetch_one(
         },
         etag,
         last_modified,
+        replace_validators: true,
         error: None,
         stories: parsed.stories,
     }))
@@ -291,7 +576,8 @@ fn writer_loop(
             return FetchSummary {
                 completed: total,
                 total,
-                errors: total,
+                commit_errors: total,
+                commit_error_message: Some(e.to_string()),
                 ..Default::default()
             };
         }
@@ -305,7 +591,6 @@ fn writer_loop(
 
     while let Some(outcome) = rx.blocking_recv() {
         record_outcome(outcome, &mut summary, &mut batch);
-        // Drain any immediately available outcomes to coalesce into one SQLite transaction.
         while batch.len() < 32 {
             match rx.try_recv() {
                 Ok(o) => record_outcome(o, &mut summary, &mut batch),
@@ -314,10 +599,7 @@ fn writer_loop(
         }
 
         if !batch.is_empty() {
-            match store.apply_feed_updates(&batch) {
-                Ok(n) => summary.new_stories += n,
-                Err(e) => log::error!("sqlite batch commit failed: {e}"),
-            }
+            commit_batch(&mut store, &batch, &mut summary);
             batch.clear();
         }
         if let Some(tx) = &events_tx {
@@ -326,23 +608,44 @@ fn writer_loop(
     }
 
     if !batch.is_empty() {
-        if let Ok(n) = store.apply_feed_updates(&batch) {
-            summary.new_stories += n;
-        }
+        commit_batch(&mut store, &batch, &mut summary);
     }
 
     summary
 }
 
-fn record_outcome(
-    outcome: FetchOutcome,
-    summary: &mut FetchSummary,
-    batch: &mut Vec<FeedUpdate>,
-) {
+fn commit_batch(store: &mut Store, batch: &[FeedUpdate], summary: &mut FetchSummary) {
+    match store.apply_feed_updates(batch) {
+        Ok(n) => summary.new_stories += n,
+        Err(e) => {
+            log::error!("sqlite batch commit failed: {e}");
+            summary.commit_errors += batch.len();
+            summary.commit_error_message = Some(e.to_string());
+        }
+    }
+}
+
+fn record_outcome(outcome: FetchOutcome, summary: &mut FetchSummary, batch: &mut Vec<FeedUpdate>) {
     summary.completed += 1;
     match outcome {
         FetchOutcome::Updated(u) => batch.push(u),
-        FetchOutcome::NotModified => summary.not_modified += 1,
+        FetchOutcome::NotModified {
+            feed_id,
+            etag,
+            last_modified,
+        } => {
+            summary.not_modified += 1;
+            // Clear stale errors and persist any updated validators returned with 304.
+            batch.push(FeedUpdate {
+                feed_id,
+                title: None,
+                etag,
+                last_modified,
+                replace_validators: false,
+                error: None,
+                stories: Vec::new(),
+            });
+        }
         FetchOutcome::Error(feed_id, msg) => {
             summary.errors += 1;
             batch.push(FeedUpdate {
@@ -350,9 +653,59 @@ fn record_outcome(
                 title: None,
                 etag: None,
                 last_modified: None,
+                replace_validators: false,
                 error: Some(msg),
                 stories: Vec::new(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_urls_expands_only_when_paging_param_present() {
+        let normal = "https://example.com/feed.xml";
+        assert_eq!(paged_urls(normal, 3), vec![normal.to_string()]);
+
+        let upwork = "https://example.com/rss?q=rust&paging=0;100";
+        assert_eq!(
+            paged_urls(upwork, 3),
+            vec![
+                "https://example.com/rss?q=rust&paging=0%3B100",
+                "https://example.com/rss?q=rust&paging=100%3B200",
+                "https://example.com/rss?q=rust&paging=200%3B300",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_validator_blocks_private_and_loopback_for_public_feeds() {
+        for bad in [
+            "http://127.0.0.1/secret",
+            "http://localhost/secret",
+            "http://f1.localhost/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///etc/passwd",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(
+                validate_redirect_url(&url, false).await.is_err(),
+                "expected {bad} to be blocked"
+            );
+        }
+
+        // Loopback feed may redirect to loopback, but never to link-local/private metadata IPs.
+        let lb = Url::parse("http://127.0.0.1:8080/next").unwrap();
+        assert!(validate_redirect_url(&lb, true).await.is_ok());
+        let meta = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(validate_redirect_url(&meta, true).await.is_err());
     }
 }

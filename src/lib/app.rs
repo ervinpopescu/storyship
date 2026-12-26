@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -9,11 +10,35 @@ use regex::Regex;
 use webbrowser;
 
 use crate::config::AppConfig;
+use crate::consts::DEFAULT_PAGES;
 use crate::fetcher::{FetchSummary, FetchTarget};
 use crate::store::{FeedRecord, Store, StorySummary};
 
 /// Number of story headers kept in memory around the current cursor in store-backed mode.
 pub const STORY_WINDOW_SIZE: usize = 200;
+/// Maximum article body bytes converted into styled UI lines for display.
+pub const MAX_DETAIL_DISPLAY_BYTES: usize = 256 * 1024;
+/// Maximum byte length of one logical line passed to the detail renderer.
+const MAX_RENDER_LINE_BYTES: usize = 512;
+
+/// Background database write requested by the TUI without blocking the event loop.
+#[derive(Debug, Clone)]
+pub enum DbWriteOp {
+    /// Persist a single story's read/unread flag.
+    SetStoryRead {
+        /// SQLite story ID.
+        story_id: i64,
+        /// Owning feed ID (used to revert unread count on failure).
+        feed_id: i64,
+        /// Desired read flag.
+        is_read: bool,
+    },
+    /// Persist mark-all-read strictly scoped to `feed_ids`.
+    MarkAllRead {
+        /// Active feed IDs (`None` only if explicitly targeting entire DB).
+        feed_ids: Option<Vec<i64>>,
+    },
+}
 
 /// Global program state
 pub struct App<'a> {
@@ -41,6 +66,8 @@ pub struct App<'a> {
     pub show_help: bool,
     /// The original URLs used to fetch the items (for refreshing)
     pub urls: Vec<String>,
+    /// Effective Upwork paging count (CLI override or config default).
+    pub upwork_pages: usize,
     /// The user-friendly names of the feeds (from RSS metadata)
     pub feed_titles: Vec<String>,
     /// Whether a refresh of the feed has been requested
@@ -77,9 +104,9 @@ pub struct App<'a> {
     // --- Store-backed fast path ---
     /// SQLite store for offline reading, read state, and windowed queries.
     pub store: Option<Store>,
-    /// Feeds loaded from SQLite (with unread counts and error status).
+    /// Feeds loaded from SQLite (strictly scoped to the active session URLs).
     pub feeds: Vec<FeedRecord>,
-    /// Total matching stories in SQLite for the active feed and search query.
+    /// Total matching stories in SQLite for the active feed scope and search query.
     pub total_stories: usize,
     /// Starting offset of `window_stories` inside `0..total_stories`.
     pub window_offset: usize,
@@ -97,6 +124,14 @@ pub struct App<'a> {
     pub item_scroll_offset: usize,
     /// Top visible row index for the feeds viewport.
     pub feed_scroll_offset: usize,
+    /// When true, enqueue SQLite writes to `pending_db_writes` instead of writing synchronously.
+    pub async_writes: bool,
+    /// Queued read-state writes drained by the TUI background writer thread.
+    pub pending_db_writes: Vec<DbWriteOp>,
+    /// Optimistic read flags for stories with in-flight background writes.
+    pub pending_read_overrides: HashMap<i64, bool>,
+    /// Most recent SQLite/query/write error message surfaced in the UI.
+    pub last_error: Option<String>,
 }
 
 /// Borders that can be dragged
@@ -117,10 +152,71 @@ pub enum ActivePane {
     Items,
 }
 
-/// Parses `[B]`/`[/B]` and `[I]`/`[/I]` markup into styled ratatui lines.
+fn push_wrapped_styled_line(
+    out: &mut Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    max_line_bytes: usize,
+) {
+    let total_bytes: usize = spans.iter().map(|s| s.content.len()).sum();
+    if total_bytes <= max_line_bytes {
+        out.push(Line::from(spans));
+        return;
+    }
+
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_len = 0usize;
+
+    for span in spans {
+        let style = span.style;
+        let text = span.content;
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let remaining_cap = max_line_bytes.saturating_sub(current_len).max(1);
+            let avail = text.len() - pos;
+            if avail <= remaining_cap {
+                current.push(Span::styled(text[pos..].to_string(), style));
+                current_len += avail;
+                break;
+            }
+            let mut end = pos + remaining_cap;
+            while end > pos && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == pos {
+                end = pos + text[pos..].chars().next().map_or(1, char::len_utf8);
+            }
+            // Prefer breaking on whitespace so words stay intact.
+            if let Some(ws_rel) = text[pos..end].rfind(' ') {
+                if ws_rel > remaining_cap / 2 {
+                    end = pos + ws_rel + 1;
+                }
+            }
+            current.push(Span::styled(text[pos..end].to_string(), style));
+            out.push(Line::from(std::mem::take(&mut current)));
+            current_len = 0;
+            pos = end;
+        }
+    }
+    if !current.is_empty() {
+        out.push(Line::from(current));
+    }
+}
+
+/// Parses `[B]`/`[/B]` and `[I]`/`[/I]` markup into bounded, chunked styled ratatui lines.
 pub fn parse_styled_lines(description: &str) -> Vec<Line<'static>> {
+    let truncated = description.len() > MAX_DETAIL_DISPLAY_BYTES;
+    let slice = if truncated {
+        let mut end = MAX_DETAIL_DISPLAY_BYTES;
+        while end > 0 && !description.is_char_boundary(end) {
+            end -= 1;
+        }
+        &description[..end]
+    } else {
+        description
+    };
+
     let mut lines = Vec::new();
-    for line_str in description.lines() {
+    for line_str in slice.lines() {
         let mut styled_spans = Vec::new();
         let mut current_style = Style::default();
         let mut last_pos = 0;
@@ -177,7 +273,15 @@ pub fn parse_styled_lines(description: &str) -> Vec<Line<'static>> {
             ));
         }
 
-        lines.push(Line::from(styled_spans));
+        push_wrapped_styled_line(&mut lines, styled_spans, MAX_RENDER_LINE_BYTES);
+    }
+
+    if truncated {
+        lines.push(Line::from(Span::styled(
+            "[... article truncated for display; press Enter or o to open full link ...]"
+                .to_string(),
+            Style::default().add_modifier(Modifier::ITALIC),
+        )));
     }
     lines
 }
@@ -190,6 +294,7 @@ impl<'a> App<'a> {
         config: AppConfig,
         offline: bool,
     ) -> Result<Self> {
+        let upwork_pages = config.upwork_pages.max(DEFAULT_PAGES);
         let feeds = if urls.is_empty() {
             store.list_feeds()?
         } else {
@@ -209,6 +314,7 @@ impl<'a> App<'a> {
             config,
             show_help: false,
             urls,
+            upwork_pages,
             feed_titles,
             refresh_requested: false,
             is_refreshing: false,
@@ -240,6 +346,10 @@ impl<'a> App<'a> {
             offline,
             item_scroll_offset: 0,
             feed_scroll_offset: 0,
+            async_writes: false,
+            pending_db_writes: Vec::new(),
+            pending_read_overrides: HashMap::new(),
+            last_error: None,
         };
         app.reload_from_store(true);
         Ok(app)
@@ -255,12 +365,13 @@ impl<'a> App<'a> {
         feed_titles: Vec<String>,
         config: AppConfig,
     ) -> Self {
+        let upwork_pages = config.upwork_pages.max(DEFAULT_PAGES);
         let mut items: Vec<(String, String, String, NaiveDateTime, usize)> = titles
             .into_iter()
-            .zip(descriptions.into_iter())
-            .zip(links.into_iter())
-            .zip(dates.into_iter())
-            .zip(source_indices.into_iter())
+            .zip(descriptions)
+            .zip(links)
+            .zip(dates)
+            .zip(source_indices)
             .map(|((((t, d), l), date_opt), src_idx)| {
                 let date = date_opt
                     .and_then(|s| App::parse_flexible_date(&s))
@@ -314,6 +425,7 @@ impl<'a> App<'a> {
             config,
             show_help: false,
             urls: Vec::new(),
+            upwork_pages,
             feed_titles,
             refresh_requested: false,
             is_refreshing: false,
@@ -345,6 +457,10 @@ impl<'a> App<'a> {
             offline: false,
             item_scroll_offset: 0,
             feed_scroll_offset: 0,
+            async_writes: false,
+            pending_db_writes: Vec::new(),
+            pending_read_overrides: HashMap::new(),
+            last_error: None,
         }
     }
 
@@ -366,12 +482,19 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Returns the currently selected SQLite feed ID (`None` for "All Feeds").
-    pub fn active_feed_id(&self) -> Option<i64> {
-        if self.selected_feed == 0 {
-            None
+    /// Returns the feed IDs strictly scoped to the current selection and session URLs.
+    pub fn scoped_feed_ids(&self) -> Option<Vec<i64>> {
+        if self.selected_feed > 0 {
+            Some(
+                self.feeds
+                    .get(self.selected_feed - 1)
+                    .map(|f| vec![f.id])
+                    .unwrap_or_default(),
+            )
+        } else if self.store.is_some() {
+            Some(self.feeds.iter().map(|f| f.id).collect())
         } else {
-            self.feeds.get(self.selected_feed - 1).map(|f| f.id)
+            None
         }
     }
 
@@ -385,36 +508,96 @@ impl<'a> App<'a> {
         self.feeds.iter().map(FetchTarget::from).collect()
     }
 
-    /// Reloads feed list and story window from SQLite.
+    fn apply_read_overrides(&self, rows: &mut [StorySummary]) {
+        if self.pending_read_overrides.is_empty() {
+            return;
+        }
+        for row in rows {
+            if let Some(&override_val) = self.pending_read_overrides.get(&row.id) {
+                row.is_read = override_val;
+            }
+        }
+    }
+
+    /// Reloads feed list and story window from SQLite while preserving selection by story ID.
     pub fn reload_from_store(&mut self, reset_cursor: bool) {
         let Some(store) = &self.store else {
             return;
         };
-        if let Ok(feeds) = store.list_feeds_for_urls(&self.urls) {
-            self.feed_titles = feeds.iter().map(|f| f.title.clone()).collect();
-            self.feeds = feeds;
-            if self.selected_feed > self.feeds.len() {
-                self.selected_feed = 0;
+        let prev_selected_id = if reset_cursor {
+            None
+        } else {
+            self.current_story_summary().map(|s| s.id)
+        };
+        let prev_index = self.index;
+        let prev_scroll = self.item_scroll_offset;
+
+        match store.list_feeds_for_urls(&self.urls) {
+            Ok(feeds) => {
+                self.feed_titles = feeds.iter().map(|f| f.title.clone()).collect();
+                self.feeds = feeds;
+                if self.selected_feed > self.feeds.len() {
+                    self.selected_feed = 0;
+                }
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed to list feeds: {e}"));
+                return;
             }
         }
-        let feed_id = self.active_feed_id();
-        self.total_stories = store
-            .count_stories(feed_id, &self.input_string)
-            .unwrap_or(0);
-        if reset_cursor || self.index >= self.total_stories {
+
+        let scope = self.scoped_feed_ids();
+        let scope_slice = scope.as_deref();
+        match store.count_stories_in(scope_slice, &self.input_string) {
+            Ok(count) => {
+                self.total_stories = count;
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.total_stories = 0;
+                self.window_stories.clear();
+                self.window_offset = 0;
+                self.last_error = Some(format!("Query failed: {e}"));
+                return;
+            }
+        }
+
+        if reset_cursor || self.total_stories == 0 {
             self.index = 0;
             self.item_scroll_offset = 0;
             self.scroll_offset = 0;
+        } else if let Some(sid) = prev_selected_id {
+            match store.find_story_index_in(scope_slice, &self.input_string, sid) {
+                Ok(Some(new_idx)) => {
+                    let delta = new_idx as isize - prev_index as isize;
+                    self.index = new_idx;
+                    self.item_scroll_offset = (prev_scroll as isize + delta)
+                        .max(0)
+                        .min(self.total_stories.saturating_sub(1) as isize)
+                        as usize;
+                }
+                Ok(None) => {
+                    self.index = self.index.min(self.total_stories.saturating_sub(1));
+                }
+                Err(e) => {
+                    self.index = self.index.min(self.total_stories.saturating_sub(1));
+                    self.last_error = Some(format!("Lookup failed: {e}"));
+                }
+            }
+        } else if self.index >= self.total_stories {
+            self.index = self.total_stories.saturating_sub(1);
+            self.scroll_offset = 0;
         }
+
         self.ensure_window_loaded(true);
         self.load_selected_body(true);
     }
 
     /// Ensures `self.index` (and visible rows) are present in `self.window_stories`.
     pub fn ensure_window_loaded(&mut self, force: bool) {
-        let Some(store) = &self.store else {
+        if self.store.is_none() {
             return;
-        };
+        }
         if self.total_stories == 0 {
             self.window_offset = 0;
             self.window_stories.clear();
@@ -427,37 +610,56 @@ impl<'a> App<'a> {
         if !in_window {
             let half = STORY_WINDOW_SIZE / 2;
             let start = self.index.saturating_sub(half);
-            let feed_id = self.active_feed_id();
-            if let Ok(rows) =
-                store.query_stories_window(feed_id, &self.input_string, start, STORY_WINDOW_SIZE)
-            {
-                self.window_offset = start;
-                self.window_stories = rows;
+            let scope = self.scoped_feed_ids();
+            let store = self.store.as_ref().unwrap();
+            match store.query_stories_window_in(
+                scope.as_deref(),
+                &self.input_string,
+                start,
+                STORY_WINDOW_SIZE,
+            ) {
+                Ok(mut rows) => {
+                    self.apply_read_overrides(&mut rows);
+                    self.window_offset = start;
+                    self.window_stories = rows;
+                }
+                Err(e) => {
+                    self.window_stories.clear();
+                    self.window_offset = 0;
+                    self.last_error = Some(format!("Window load failed: {e}"));
+                }
             }
         }
         self.list_state.select(Some(self.index));
     }
 
-    /// Ensures the viewport slice `[scroll_offset .. scroll_offset + height]` is covered by `window_stories`.
+    /// Ensures the viewport slice `[start .. start + height]` is covered by `window_stories`.
     pub fn ensure_viewport_loaded(&mut self, start: usize, height: usize) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if self.total_stories == 0 || height == 0 {
+        if self.store.is_none() || self.total_stories == 0 || height == 0 {
             return;
         }
         let end = (start + height).min(self.total_stories);
-        let covered = start >= self.window_offset
-            && end <= self.window_offset + self.window_stories.len();
+        let covered =
+            start >= self.window_offset && end <= self.window_offset + self.window_stories.len();
         if !covered {
             let new_start = start.saturating_sub(STORY_WINDOW_SIZE / 4);
             let limit = STORY_WINDOW_SIZE.max(height + 32);
-            let feed_id = self.active_feed_id();
-            if let Ok(rows) =
-                store.query_stories_window(feed_id, &self.input_string, new_start, limit)
-            {
-                self.window_offset = new_start;
-                self.window_stories = rows;
+            let scope = self.scoped_feed_ids();
+            let store = self.store.as_ref().unwrap();
+            match store.query_stories_window_in(
+                scope.as_deref(),
+                &self.input_string,
+                new_start,
+                limit,
+            ) {
+                Ok(mut rows) => {
+                    self.apply_read_overrides(&mut rows);
+                    self.window_offset = new_start;
+                    self.window_stories = rows;
+                }
+                Err(e) => {
+                    self.last_error = Some(format!("Viewport load failed: {e}"));
+                }
             }
         }
     }
@@ -473,8 +675,15 @@ impl<'a> App<'a> {
         }
         self.cached_body_id = selected_id;
         if let Some(id) = selected_id {
-            let body = store.get_story_body(id).ok().flatten().unwrap_or_default();
-            self.cached_body_lines = parse_styled_lines(&body);
+            match store.get_story_body(id) {
+                Ok(body) => {
+                    self.cached_body_lines = parse_styled_lines(&body.unwrap_or_default());
+                }
+                Err(e) => {
+                    self.cached_body_lines.clear();
+                    self.last_error = Some(format!("Body load failed: {e}"));
+                }
+            }
         } else {
             self.cached_body_lines.clear();
         }
@@ -488,22 +697,10 @@ impl<'a> App<'a> {
         self.window_stories.get(self.index - self.window_offset)
     }
 
-    /// Toggles read/unread state on the currently selected story and persists to SQLite.
-    pub fn toggle_current_read(&mut self) {
-        let Some((story_id, feed_id, new_read)) = self
-            .current_story_summary()
-            .map(|s| (s.id, s.feed_id, !s.is_read))
-        else {
-            return;
-        };
-        if let Some(store) = &self.store {
-            if store.set_story_read(story_id, new_read).is_ok() {
-                if let Some(slot) = self
-                    .window_stories
-                    .get_mut(self.index.saturating_sub(self.window_offset))
-                {
-                    slot.is_read = new_read;
-                }
+    fn apply_local_read_state(&mut self, story_id: i64, feed_id: i64, new_read: bool) {
+        if let Some(slot) = self.window_stories.iter_mut().find(|s| s.id == story_id) {
+            if slot.is_read != new_read {
+                slot.is_read = new_read;
                 if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == feed_id) {
                     if new_read {
                         feed.unread_count = feed.unread_count.saturating_sub(1);
@@ -515,7 +712,56 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Marks the currently selected story as read in SQLite.
+    /// Handles completion of a background [`DbWriteOp`].
+    pub fn handle_db_write_result(&mut self, op: DbWriteOp, result: Result<(), String>) {
+        match op {
+            DbWriteOp::SetStoryRead {
+                story_id,
+                feed_id,
+                is_read,
+            } => {
+                self.pending_read_overrides.remove(&story_id);
+                if let Err(err) = result {
+                    self.apply_local_read_state(story_id, feed_id, !is_read);
+                    self.last_error = Some(format!("Save read state failed: {err}"));
+                }
+            }
+            DbWriteOp::MarkAllRead { .. } => {
+                if let Err(err) = result {
+                    self.last_error = Some(format!("Mark all read failed: {err}"));
+                    self.reload_from_store(false);
+                }
+            }
+        }
+    }
+
+    /// Toggles read/unread state on the currently selected story.
+    pub fn toggle_current_read(&mut self) {
+        let Some((story_id, feed_id, new_read)) = self
+            .current_story_summary()
+            .map(|s| (s.id, s.feed_id, !s.is_read))
+        else {
+            return;
+        };
+        if self.async_writes {
+            self.pending_read_overrides.insert(story_id, new_read);
+            self.apply_local_read_state(story_id, feed_id, new_read);
+            self.pending_db_writes.push(DbWriteOp::SetStoryRead {
+                story_id,
+                feed_id,
+                is_read: new_read,
+            });
+            return;
+        }
+        if let Some(store) = &self.store {
+            match store.set_story_read(story_id, new_read) {
+                Ok(()) => self.apply_local_read_state(story_id, feed_id, new_read),
+                Err(e) => self.last_error = Some(format!("Save read state failed: {e}")),
+            }
+        }
+    }
+
+    /// Marks the currently selected story as read.
     pub fn mark_current_read(&mut self) {
         let Some((story_id, feed_id, was_read)) = self
             .current_story_summary()
@@ -526,27 +772,48 @@ impl<'a> App<'a> {
         if was_read {
             return;
         }
+        if self.async_writes {
+            self.pending_read_overrides.insert(story_id, true);
+            self.apply_local_read_state(story_id, feed_id, true);
+            self.pending_db_writes.push(DbWriteOp::SetStoryRead {
+                story_id,
+                feed_id,
+                is_read: true,
+            });
+            return;
+        }
         if let Some(store) = &self.store {
-            if store.set_story_read(story_id, true).is_ok() {
-                if let Some(slot) = self
-                    .window_stories
-                    .get_mut(self.index.saturating_sub(self.window_offset))
-                {
-                    slot.is_read = true;
-                }
-                if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == feed_id) {
-                    feed.unread_count = feed.unread_count.saturating_sub(1);
-                }
+            match store.set_story_read(story_id, true) {
+                Ok(()) => self.apply_local_read_state(story_id, feed_id, true),
+                Err(e) => self.last_error = Some(format!("Save read state failed: {e}")),
             }
         }
     }
 
-    /// Marks all stories in the active feed (or all feeds) as read in SQLite.
+    /// Marks all stories strictly within the active feed (or active session feed set) as read.
     pub fn mark_active_feed_read(&mut self) {
-        let feed_id = self.active_feed_id();
+        let scope = self.scoped_feed_ids();
+        if self.async_writes {
+            if let Some(ids) = &scope {
+                for row in &mut self.window_stories {
+                    if ids.contains(&row.feed_id) {
+                        row.is_read = true;
+                    }
+                }
+                for feed in &mut self.feeds {
+                    if ids.contains(&feed.id) {
+                        feed.unread_count = 0;
+                    }
+                }
+            }
+            self.pending_db_writes
+                .push(DbWriteOp::MarkAllRead { feed_ids: scope });
+            return;
+        }
         if let Some(store) = &self.store {
-            if store.mark_all_read(feed_id).is_ok() {
-                self.reload_from_store(false);
+            match store.mark_all_read_in(scope.as_deref()) {
+                Ok(()) => self.reload_from_store(false),
+                Err(e) => self.last_error = Some(format!("Mark all read failed: {e}")),
             }
         }
     }
@@ -657,14 +924,22 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Updates the filtered list based on the active feed and `input_string`.
+    /// Updates the filtered list based on the active feed scope and `input_string`.
     pub fn update_filter(&mut self) {
         if self.store.is_some() {
-            let feed_id = self.active_feed_id();
-            if let Some(store) = &self.store {
-                self.total_stories = store
-                    .count_stories(feed_id, &self.input_string)
-                    .unwrap_or(0);
+            let scope = self.scoped_feed_ids();
+            let store = self.store.as_ref().unwrap();
+            match store.count_stories_in(scope.as_deref(), &self.input_string) {
+                Ok(count) => {
+                    self.total_stories = count;
+                    self.last_error = None;
+                }
+                Err(e) => {
+                    self.total_stories = 0;
+                    self.window_stories.clear();
+                    self.window_offset = 0;
+                    self.last_error = Some(format!("Search failed: {e}"));
+                }
             }
             self.index = 0;
             self.item_scroll_offset = 0;
@@ -804,7 +1079,10 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::ParsedStory;
+    use crate::store::FeedUpdate;
     use chrono::Datelike;
+    use tempfile::tempdir;
 
     #[test]
     fn test_parse_flexible_date() {
@@ -891,5 +1169,139 @@ mod tests {
         );
         app.decrement_index();
         assert_eq!(app.index, 0);
+    }
+
+    #[test]
+    fn preserves_selected_story_id_when_newer_story_arrives() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("sel.db");
+        let mut store = Store::open(&db).unwrap();
+        let url = "http://example.com/feed".to_string();
+        let fid = store.ensure_feeds(&[url.clone()]).unwrap()[0].id;
+        store
+            .apply_feed_updates(&[FeedUpdate {
+                feed_id: fid,
+                title: Some("Feed".into()),
+                etag: None,
+                last_modified: None,
+                replace_validators: true,
+                error: None,
+                stories: vec![ParsedStory {
+                    guid: "alpha".into(),
+                    title: "Alpha".into(),
+                    link: "http://example.com/alpha".into(),
+                    body: "Alpha body".into(),
+                    published_at: 100,
+                }],
+            }])
+            .unwrap();
+
+        let mut app = App::from_store(store, vec![url], AppConfig::default(), true).unwrap();
+        assert_eq!(app.current_story_summary().unwrap().title, "Alpha");
+
+        // A newer story ("Bravo") arrives in the DB on another connection.
+        let mut writer = Store::open(&db).unwrap();
+        writer
+            .apply_feed_updates(&[FeedUpdate {
+                feed_id: fid,
+                title: None,
+                etag: None,
+                last_modified: None,
+                replace_validators: false,
+                error: None,
+                stories: vec![ParsedStory {
+                    guid: "bravo".into(),
+                    title: "Bravo".into(),
+                    link: "http://example.com/bravo".into(),
+                    body: "Bravo body".into(),
+                    published_at: 200,
+                }],
+            }])
+            .unwrap();
+
+        app.reload_from_store(false);
+        assert_eq!(app.index, 1, "Alpha shifted to index 1");
+        assert_eq!(
+            app.current_story_summary().unwrap().title,
+            "Alpha",
+            "selection must stay on Alpha"
+        );
+        app.toggle_current_read();
+
+        let check = Store::open(&db).unwrap();
+        let rows = check.query_stories_window(Some(fid), "", 0, 10).unwrap();
+        assert_eq!(rows[0].title, "Bravo");
+        assert!(!rows[0].is_read, "Bravo must remain unread");
+        assert_eq!(rows[1].title, "Alpha");
+        assert!(rows[1].is_read, "Alpha must be marked read");
+    }
+
+    #[test]
+    fn app_all_feeds_scopes_to_session_urls_only() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("scope.db");
+        let mut store = Store::open(&db).unwrap();
+        let u1 = "http://old.example/rss".to_string();
+        let u2 = "http://active.example/rss".to_string();
+        let feeds = store.ensure_feeds(&[u1, u2.clone()]).unwrap();
+        store
+            .apply_feed_updates(&[
+                FeedUpdate {
+                    feed_id: feeds[0].id,
+                    title: Some("Old".into()),
+                    etag: None,
+                    last_modified: None,
+                    replace_validators: true,
+                    error: None,
+                    stories: vec![ParsedStory {
+                        guid: "old1".into(),
+                        title: "Old Story".into(),
+                        link: "".into(),
+                        body: "Old".into(),
+                        published_at: 300,
+                    }],
+                },
+                FeedUpdate {
+                    feed_id: feeds[1].id,
+                    title: Some("Active".into()),
+                    etag: None,
+                    last_modified: None,
+                    replace_validators: true,
+                    error: None,
+                    stories: vec![ParsedStory {
+                        guid: "act1".into(),
+                        title: "Active Story".into(),
+                        link: "".into(),
+                        body: "Active".into(),
+                        published_at: 100,
+                    }],
+                },
+            ])
+            .unwrap();
+
+        let mut app = App::from_store(store, vec![u2], AppConfig::default(), true).unwrap();
+        assert_eq!(app.total_stories, 1, "must not leak Old Story");
+        assert_eq!(app.current_story_summary().unwrap().title, "Active Story");
+
+        app.mark_active_feed_read();
+        let check = Store::open(&db).unwrap();
+        let old_rows = check
+            .query_stories_window(Some(feeds[0].id), "", 0, 10)
+            .unwrap();
+        assert!(!old_rows[0].is_read, "Old Story must stay unread");
+    }
+
+    #[test]
+    fn parse_styled_lines_bounds_2mb_article_and_long_lines() {
+        let huge = "a".repeat(2 * 1024 * 1024);
+        let start = Instant::now();
+        let lines = parse_styled_lines(&huge);
+        assert!(start.elapsed().as_millis() < 200);
+        assert!(lines.len() > 100, "huge single line must be chunked");
+        assert!(lines
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("truncated for display"));
     }
 }

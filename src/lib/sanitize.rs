@@ -46,15 +46,35 @@ pub fn sanitize_text(input: &str, allow_newlines: bool) -> String {
     out
 }
 
-/// Sanitizes a URL from a feed and returns `Some(cleaned)` only for `http://` or `https://` URLs.
+/// Sanitizes a URL from a feed and returns `Some(cleaned)` only for valid `http://` or `https://` URLs with a non-empty host.
 pub fn sanitize_url(input: &str) -> Option<String> {
     let cleaned = sanitize_text(input, false);
     let trimmed = cleaned.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
-    } else {
-        None
+    if trimmed.is_empty() {
+        return None;
     }
+    // WHATWG URL parsing collapses `https:///path` into `https://path/`; reject empty authority.
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return None;
+    };
+    let after_scheme = &trimmed[scheme_len..];
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.trim().is_empty() {
+        return None;
+    }
+    Some(parsed.into())
 }
 
 fn skip_esc_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -123,14 +143,28 @@ mod tests {
 
     #[test]
     fn single_line_flattens_newlines_and_tabs() {
-        assert_eq!(sanitize_text("line one\nline two\ttab\r", false), "line one line two tab ");
-        assert_eq!(sanitize_text("line one\nline two\ttab\r", true), "line one\nline two tab");
+        assert_eq!(
+            sanitize_text("line one\nline two\ttab\r", false),
+            "line one line two tab "
+        );
+        assert_eq!(
+            sanitize_text("line one\nline two\ttab\r", true),
+            "line one\nline two tab"
+        );
     }
 
     #[test]
-    fn sanitize_url_blocks_non_http_schemes_and_escapes() {
+    fn sanitize_url_blocks_non_http_schemes_malformed_and_escapes() {
         assert_eq!(sanitize_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_url("data:text/html,hi"), None);
+        assert_eq!(sanitize_url("https://"), None);
+        assert_eq!(sanitize_url("http://"), None);
+        assert_eq!(sanitize_url("https:///etc/passwd"), None);
+        assert_eq!(sanitize_url("http://:8080/path"), None);
+        assert_eq!(sanitize_url("https://user@"), None);
+        assert_eq!(sanitize_url("http:foo"), None);
+        assert_eq!(sanitize_url(""), None);
         assert_eq!(
             sanitize_url("http://ok.example/\x1b[31m"),
             Some("http://ok.example/".to_string())

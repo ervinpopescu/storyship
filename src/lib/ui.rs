@@ -104,7 +104,69 @@ fn clamp_scroll(selected: usize, current_offset: usize, viewport: usize, total: 
     off
 }
 
-/// Renders the 3-pane UI, slicing both Feeds and Items lists to only the visible rows.
+fn visible_detail_lines<'a>(
+    lines: &'a [Line<'static>],
+    query: &str,
+    scroll_offset: u16,
+    inner_width: u16,
+    inner_height: u16,
+) -> (Vec<Line<'a>>, u16) {
+    let width = inner_width.max(1) as usize;
+    let target_start = scroll_offset as usize;
+    let target_end = target_start.saturating_add(inner_height.max(1) as usize + 4);
+
+    let mut visual_row = 0usize;
+    let mut start_idx = 0usize;
+    let mut local_scroll = 0usize;
+    let mut started = false;
+    let mut out = Vec::with_capacity(inner_height.max(1) as usize + 4);
+
+    for (idx, line) in lines.iter().enumerate() {
+        let w = line.width();
+        let rows = if w == 0 { 1 } else { w.div_ceil(width) };
+        let next_row = visual_row + rows;
+
+        if !started && next_row > target_start {
+            started = true;
+            start_idx = idx;
+            local_scroll = target_start.saturating_sub(visual_row);
+        }
+        if started {
+            if query.is_empty() {
+                out.push(line.clone());
+            } else {
+                let mut spans = Vec::new();
+                for span in &line.spans {
+                    spans.extend(highlight_query(span.content.as_ref(), query, span.style));
+                }
+                out.push(Line::from(spans));
+            }
+            if next_row >= target_end {
+                break;
+            }
+        }
+        visual_row = next_row;
+    }
+
+    if !started && !lines.is_empty() {
+        let _ = start_idx;
+        let last = lines.last().unwrap();
+        if query.is_empty() {
+            out.push(last.clone());
+        } else {
+            let mut spans = Vec::new();
+            for span in &last.spans {
+                spans.extend(highlight_query(span.content.as_ref(), query, span.style));
+            }
+            out.push(Line::from(spans));
+        }
+        local_scroll = 0;
+    }
+
+    (out, local_scroll.min(u16::MAX as usize) as u16)
+}
+
+/// Renders the 3-pane UI, slicing Feeds, Items, and Detail lines to visible viewport rows.
 pub fn render(app: &mut App, frame: &mut Frame<'_>) {
     let mut highlight_color = parse_color(&app.config.theme.highlight_color);
     let mut border_color = parse_color(&app.config.theme.border_color);
@@ -200,11 +262,13 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         .title(format!(" Feeds ({}) ", app.feed_count()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.active_pane == ActivePane::Feeds {
-            highlight_color
-        } else {
-            border_color
-        }));
+        .border_style(
+            Style::default().fg(if app.active_pane == ActivePane::Feeds {
+                highlight_color
+            } else {
+                border_color
+            }),
+        );
 
     let feeds_list = List::new(feed_items)
         .block(feeds_block)
@@ -234,7 +298,11 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
     let (search_chunk, items_chunk) = (middle_chunks[0], middle_chunks[1]);
 
     // Search Bar
-    let input_label = if app.input_mode { " [EDIT] " } else { " [VIEW] " };
+    let input_label = if app.input_mode {
+        " [EDIT] "
+    } else {
+        " [VIEW] "
+    };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -275,7 +343,9 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
                     let base_style = if story.is_read {
                         Style::default().fg(Color::DarkGray)
                     } else {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
                     };
                     let prefix = if story.is_read { "  " } else { "* " };
                     let mut spans = Vec::with_capacity(4);
@@ -301,11 +371,13 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         .title(format!(" Items ({total_items}) "))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.active_pane == ActivePane::Items {
-            highlight_color
-        } else {
-            border_color
-        }));
+        .border_style(
+            Style::default().fg(if app.active_pane == ActivePane::Items {
+                highlight_color
+            } else {
+                border_color
+            }),
+        );
 
     let list = List::new(list_items)
         .block(list_block)
@@ -330,14 +402,18 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
             .border_type(BorderType::Rounded)
             .padding(Padding::uniform(1))
             .border_style(Style::default().fg(border_color));
-        let empty_msg = if app.is_refreshing {
-            "Fetching feeds in background..."
+        let empty_msg = if let Some(err) = &app.last_error {
+            format!("Error: {err}")
+        } else if app.is_refreshing {
+            "Fetching feeds in background...".to_string()
         } else {
-            "No results found."
+            "No results found.".to_string()
         };
         let text = Paragraph::new(empty_msg)
             .block(block)
-            .style(Style::default().fg(if app.is_refreshing {
+            .style(Style::default().fg(if app.last_error.is_some() {
+                Color::Red
+            } else if app.is_refreshing {
                 highlight_color
             } else {
                 Color::Red
@@ -357,31 +433,22 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
                 .border_style(Style::default().fg(border_color))
                 .padding(Padding::uniform(1));
 
-            let rendered_lines: Vec<Line<'_>> = if query.is_empty() {
-                app.cached_body_lines.clone()
-            } else {
-                app.cached_body_lines
-                    .iter()
-                    .map(|line| {
-                        let mut spans = Vec::new();
-                        for span in &line.spans {
-                            spans.extend(highlight_query(
-                                span.content.as_ref(),
-                                &query,
-                                span.style,
-                            ));
-                        }
-                        Line::from(spans)
-                    })
-                    .collect()
-            };
+            let inner_w = detail_chunk.width.saturating_sub(4);
+            let inner_h = detail_chunk.height.saturating_sub(4);
+            let (rendered_lines, local_scroll) = visible_detail_lines(
+                &app.cached_body_lines,
+                &query,
+                app.scroll_offset,
+                inner_w,
+                inner_h,
+            );
 
             let description = Paragraph::new(rendered_lines)
                 .block(description_block)
                 .wrap(Wrap { trim: false })
                 .style(Style::default().fg(Color::White))
                 .alignment(Alignment::Left)
-                .scroll((app.scroll_offset, 0));
+                .scroll((local_scroll, 0));
 
             frame.render_widget(description, detail_chunk);
         }
@@ -434,8 +501,8 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
     let refresh_info = if app.is_refreshing {
         if let Some(s) = &app.refresh_summary {
             format!(
-                " [Refreshing {}/{} (+{} new, {} err)] ",
-                s.completed, s.total, s.new_stories, s.errors
+                " [Refreshing {}/{} (+{} new, {} err, {} db err)] ",
+                s.completed, s.total, s.new_stories, s.errors, s.commit_errors
             )
         } else {
             " [Refreshing...] ".to_string()
@@ -444,7 +511,9 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         String::new()
     };
 
-    let help_text = if app.input_mode {
+    let help_text = if let Some(err) = &app.last_error {
+        format!(" [ERR: {err}]  [r] Refresh  [q] Quit ")
+    } else if app.input_mode {
         " [Enter] Search  [Esc] Back ".to_string()
     } else {
         format!(
@@ -452,7 +521,12 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
             refresh_info, scroll_speed_info, mouse_info
         )
     };
-    let status_bar = Paragraph::new(help_text).style(if app.is_refreshing {
+    let status_bar = Paragraph::new(help_text).style(if app.last_error.is_some() {
+        Style::default()
+            .bg(Color::Red)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else if app.is_refreshing {
         Style::default()
             .bg(highlight_color)
             .fg(Color::Black)
@@ -542,5 +616,20 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn visible_detail_lines_bounds_huge_article() {
+        let lines: Vec<Line<'static>> = (0..5_000)
+            .map(|i| Line::from(format!("Line {i:04} content")))
+            .collect();
+        let (slice, local_scroll) = visible_detail_lines(&lines, "", 100, 80, 30);
+        assert_eq!(local_scroll, 0);
+        assert!(
+            slice.len() <= 35,
+            "expected bounded slice, got {}",
+            slice.len()
+        );
+        assert_eq!(slice[0].to_string(), "Line 0100 content");
     }
 }

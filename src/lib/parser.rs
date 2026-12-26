@@ -1,20 +1,33 @@
 //! Fast streaming parser for RSS 2.0, RSS 1.0 (RDF), and Atom feeds.
 //!
-//! Uses `quick-xml` with a single-pass HTML cleaner (no regex compilation per item)
-//! and sanitizes all text and URLs through [`crate::sanitize`].
+//! Uses `quick-xml` with a strictly O(N) HTML cleaner, XML charset decoding
+//! (including `windows-1251`), Atom XHTML preservation, `xml:base` relative
+//! link resolution, parse budgets/deadlines, and terminal escape sanitization.
+
+use std::collections::HashMap;
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use html_escape::decode_html_entities;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 use crate::sanitize::{sanitize_text, sanitize_url};
 
+/// Maximum number of stories parsed from a single feed.
+pub const MAX_STORIES_PER_FEED: usize = 25_000;
+/// Maximum raw body bytes kept for a single story.
+pub const MAX_BODY_BYTES_PER_STORY: usize = 512 * 1024;
+/// Maximum raw title/link/guid/date bytes kept for a single field.
+pub const MAX_FIELD_BYTES: usize = 4 * 1024;
+/// Maximum cumulative parsed story bytes across one feed.
+pub const MAX_TOTAL_PARSED_BYTES: usize = 32 * 1024 * 1024;
+
 /// A single parsed story from an RSS or Atom feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStory {
-    /// Stable identifier for deduplication (`guid`, `id`, or fallback link/title).
+    /// Stable identifier for deduplication (`guid`, `id`, link, or synthetic hash).
     pub guid: String,
     /// Single-line sanitized title.
     pub title: String,
@@ -26,11 +39,13 @@ pub struct ParsedStory {
     pub published_at: i64,
 }
 
-/// A parsed feed title and its stories.
+/// A parsed feed header and its stories.
 #[derive(Debug, Clone)]
 pub struct ParsedFeed {
     /// Single-line sanitized feed title.
     pub title: String,
+    /// Sanitized feed-level `http://` or `https://` link (empty if absent or unsafe).
+    pub link: String,
     /// Parsed stories in feed order.
     pub stories: Vec<ParsedStory>,
 }
@@ -42,6 +57,22 @@ enum FeedKind {
     Atom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    Title,
+    Description,
+    Content,
+    FeedTitle,
+}
+
+struct RichCapture {
+    target: CaptureTarget,
+    start_depth: usize,
+    is_xhtml: bool,
+    buf: String,
+    limit: usize,
+}
+
 #[derive(Default)]
 struct ItemBuf {
     guid: String,
@@ -50,10 +81,22 @@ struct ItemBuf {
     description: String,
     content: String,
     date: String,
+    body_already_formatted: bool,
+    title_already_formatted: bool,
+    base_url: Option<String>,
 }
 
 /// Parses RSS 2.0, RSS 1.0 (RDF), or Atom XML bytes into a [`ParsedFeed`].
 pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
+    parse_feed_with_options(bytes, None, None)
+}
+
+/// Parses RSS 2.0, RSS 1.0 (RDF), or Atom XML bytes with an optional base URL and deadline.
+pub fn parse_feed_with_options(
+    bytes: &[u8],
+    base_url: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<ParsedFeed> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(false);
     // Allow slightly malformed feeds without failing on missing end tags or entities.
@@ -62,18 +105,58 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
     let mut buf = Vec::with_capacity(4096);
     let mut kind = FeedKind::Unknown;
     let mut feed_title = String::new();
+    let mut feed_link = String::new();
+    let mut feed_link_is_alternate = false;
     let mut stories = Vec::new();
+    let mut seen_synth_guids: HashMap<String, usize> = HashMap::new();
+    let mut total_bytes = 0usize;
+
+    let mut depth = 0usize;
+    let mut base_stack: Vec<(usize, String)> = Vec::new();
+    if let Some(b) = base_url.and_then(sanitize_url) {
+        base_stack.push((0, b));
+    }
 
     let mut in_item = false;
     let mut in_channel = false;
     let mut current_tag = String::new();
     let mut text_buf = String::new();
+    let mut text_limit = MAX_FIELD_BYTES;
     let mut item = ItemBuf::default();
+    let mut capture: Option<RichCapture> = None;
+    let mut events_seen = 0usize;
 
     loop {
+        events_seen += 1;
+        if events_seen & 0xff == 0 {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Err(anyhow!("feed parse timed out"));
+                }
+            }
+        }
+
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let local = local_name_lower(e.name().as_ref());
+                let decoder = reader.decoder();
+
+                if let Some(xml_base) = extract_attr(&e, b"xml:base", decoder) {
+                    let parent = base_stack.last().map(|(_, s)| s.as_str());
+                    if let Some(resolved) = resolve_link(&xml_base, parent) {
+                        base_stack.push((depth, resolved));
+                    }
+                }
+
+                if let Some(cap) = capture.as_mut() {
+                    if cap.is_xhtml {
+                        emit_xhtml_tag(&local, false, &mut cap.buf, cap.limit);
+                    }
+                    buf.clear();
+                    continue;
+                }
+
                 if kind == FeedKind::Unknown {
                     match local.as_str() {
                         "rss" | "rdf" => kind = FeedKind::Rss,
@@ -81,66 +164,263 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
                         _ => {}
                     }
                 }
+
                 match local.as_str() {
                     "channel" if kind == FeedKind::Rss => in_channel = true,
                     "item" if kind == FeedKind::Rss => {
                         in_item = true;
-                        item = ItemBuf::default();
+                        item = ItemBuf {
+                            base_url: base_stack.last().map(|(_, s)| s.clone()),
+                            ..Default::default()
+                        };
                     }
                     "entry" if kind == FeedKind::Atom => {
                         in_item = true;
-                        item = ItemBuf::default();
+                        item = ItemBuf {
+                            base_url: base_stack.last().map(|(_, s)| s.clone()),
+                            ..Default::default()
+                        };
                     }
-                    "link" if kind == FeedKind::Atom && in_item => {
-                        if let Some(href) = extract_atom_link(&e, reader.decoder()) {
-                            if item.link.is_empty() {
-                                item.link = href;
+                    "link" if kind == FeedKind::Atom => {
+                        let active_base = base_stack.last().map(|(_, s)| s.as_str()).or(
+                            if !feed_link.is_empty() {
+                                Some(feed_link.as_str())
+                            } else {
+                                None
+                            },
+                        );
+                        if in_item {
+                            if let Some((href, _)) = extract_atom_link(&e, decoder) {
+                                if item.link.is_empty() {
+                                    if let Some(resolved) = resolve_link(&href, active_base) {
+                                        item.link = resolved;
+                                    }
+                                }
+                            }
+                        } else if let Some((href, is_alt)) = extract_atom_feed_link(&e, decoder) {
+                            if feed_link.is_empty() || (is_alt && !feed_link_is_alternate) {
+                                if let Some(resolved) = resolve_link(&href, active_base) {
+                                    feed_link = resolved;
+                                    feed_link_is_alternate = is_alt;
+                                }
                             }
                         }
                         current_tag.clear();
                     }
+                    "content" | "summary" | "title" if kind == FeedKind::Atom => {
+                        let is_xhtml = extract_attr(&e, b"type", decoder)
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("xhtml"));
+                        let target = if in_item {
+                            match local.as_str() {
+                                "title" => Some(CaptureTarget::Title),
+                                "summary" => Some(CaptureTarget::Description),
+                                "content" => Some(CaptureTarget::Content),
+                                _ => None,
+                            }
+                        } else if local == "title" && feed_title.is_empty() {
+                            Some(CaptureTarget::FeedTitle)
+                        } else {
+                            None
+                        };
+                        if let (true, Some(target)) = (is_xhtml, target) {
+                            let limit = if matches!(
+                                target,
+                                CaptureTarget::Description | CaptureTarget::Content
+                            ) {
+                                MAX_BODY_BYTES_PER_STORY
+                            } else {
+                                MAX_FIELD_BYTES
+                            };
+                            capture = Some(RichCapture {
+                                target,
+                                start_depth: depth,
+                                is_xhtml: true,
+                                buf: String::new(),
+                                limit,
+                            });
+                            current_tag.clear();
+                        } else {
+                            current_tag = local;
+                            text_buf.clear();
+                            text_limit = field_limit(&current_tag);
+                        }
+                    }
                     _ => {
                         current_tag = local;
                         text_buf.clear();
+                        text_limit = field_limit(&current_tag);
                     }
                 }
             }
             Ok(Event::Empty(e)) => {
                 let local = local_name_lower(e.name().as_ref());
-                if kind == FeedKind::Atom && in_item && local == "link" {
-                    if let Some(href) = extract_atom_link(&e, reader.decoder()) {
-                        if item.link.is_empty() {
-                            item.link = href;
+                let decoder = reader.decoder();
+                if let Some(cap) = capture.as_mut() {
+                    if cap.is_xhtml && local == "br" {
+                        push_bounded(&mut cap.buf, "\n", cap.limit);
+                    }
+                    buf.clear();
+                    continue;
+                }
+                if kind == FeedKind::Atom && local == "link" {
+                    let active_base =
+                        base_stack
+                            .last()
+                            .map(|(_, s)| s.as_str())
+                            .or(if !feed_link.is_empty() {
+                                Some(feed_link.as_str())
+                            } else {
+                                None
+                            });
+                    if in_item {
+                        if let Some((href, _)) = extract_atom_link(&e, decoder) {
+                            if item.link.is_empty() {
+                                if let Some(resolved) = resolve_link(&href, active_base) {
+                                    item.link = resolved;
+                                }
+                            }
+                        }
+                    } else if let Some((href, is_alt)) = extract_atom_feed_link(&e, decoder) {
+                        if feed_link.is_empty() || (is_alt && !feed_link_is_alternate) {
+                            if let Some(resolved) = resolve_link(&href, active_base) {
+                                feed_link = resolved;
+                                feed_link_is_alternate = is_alt;
+                            }
                         }
                     }
                 }
             }
             Ok(Event::Text(e)) => {
-                if !current_tag.is_empty() {
-                    if let Ok(t) = e.unescape() {
-                        text_buf.push_str(&t);
-                    } else if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
-                        text_buf.push_str(raw);
+                let decoder = reader.decoder();
+                if let Some(cap) = capture.as_mut() {
+                    if cap.buf.len() < cap.limit {
+                        let decoded = decoder
+                            .decode(e.as_ref())
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                        if cap.is_xhtml {
+                            let unescaped = decode_html_entities(&decoded);
+                            let safe = sanitize_text(&unescaped, true);
+                            push_bounded(&mut cap.buf, &safe, cap.limit);
+                        } else {
+                            push_bounded(&mut cap.buf, &decoded, cap.limit);
+                        }
                     }
+                } else if !current_tag.is_empty() && text_buf.len() < text_limit {
+                    let decoded = decoder
+                        .decode(e.as_ref())
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    push_bounded(&mut text_buf, &decoded, text_limit);
                 }
             }
             Ok(Event::CData(e)) => {
-                if !current_tag.is_empty() {
-                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                let decoder = reader.decoder();
+                if let Some(cap) = capture.as_mut() {
+                    if cap.buf.len() < cap.limit {
+                        let decoded = decoder
+                            .decode(e.as_ref())
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                        if cap.is_xhtml {
+                            let safe = sanitize_text(&decoded, true);
+                            push_bounded(&mut cap.buf, &safe, cap.limit);
+                        } else {
+                            push_bounded(&mut cap.buf, &decoded, cap.limit);
+                        }
+                    }
+                } else if !current_tag.is_empty() && text_buf.len() < text_limit {
+                    let decoded = decoder
+                        .decode(e.as_ref())
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    push_bounded(&mut text_buf, &decoded, text_limit);
                 }
             }
             Ok(Event::End(e)) => {
                 let local = local_name_lower(e.name().as_ref());
+                let ending_depth = depth;
+                depth = depth.saturating_sub(1);
+
+                if let Some(cap) = capture.as_mut() {
+                    if ending_depth == cap.start_depth {
+                        let finished = capture.take().unwrap();
+                        let val = if finished.is_xhtml {
+                            normalize_multiline(&finished.buf)
+                        } else {
+                            finished.buf
+                        };
+                        match finished.target {
+                            CaptureTarget::Title => {
+                                item.title =
+                                    collapse_spaces_single_line(&sanitize_text(&val, false));
+                                item.title_already_formatted = finished.is_xhtml;
+                            }
+                            CaptureTarget::Description => {
+                                if item.description.is_empty() {
+                                    item.description = val;
+                                    if item.content.is_empty() {
+                                        item.body_already_formatted = finished.is_xhtml;
+                                    }
+                                }
+                            }
+                            CaptureTarget::Content => {
+                                item.content = val;
+                                item.body_already_formatted = finished.is_xhtml;
+                            }
+                            CaptureTarget::FeedTitle => {
+                                feed_title =
+                                    collapse_spaces_single_line(&sanitize_text(&val, false));
+                            }
+                        }
+                    } else if cap.is_xhtml {
+                        emit_xhtml_tag(&local, true, &mut cap.buf, cap.limit);
+                    }
+                    if base_stack.last().is_some_and(|(d, _)| *d == ending_depth) {
+                        base_stack.pop();
+                    }
+                    buf.clear();
+                    continue;
+                }
+
                 if in_item {
                     match local.as_str() {
                         "item" | "entry" => {
-                            stories.push(finalize_item(&item));
+                            if stories.len() < MAX_STORIES_PER_FEED
+                                && total_bytes < MAX_TOTAL_PARSED_BYTES
+                            {
+                                let active_base = item
+                                    .base_url
+                                    .as_deref()
+                                    .or_else(|| base_stack.last().map(|(_, s)| s.as_str()))
+                                    .or(if !feed_link.is_empty() {
+                                        Some(feed_link.as_str())
+                                    } else {
+                                        None
+                                    });
+                                let story =
+                                    finalize_item(&item, active_base, &mut seen_synth_guids);
+                                total_bytes = total_bytes
+                                    .saturating_add(story.title.len())
+                                    .saturating_add(story.body.len())
+                                    .saturating_add(story.link.len());
+                                stories.push(story);
+                            }
                             in_item = false;
                             current_tag.clear();
                             text_buf.clear();
+                            if stories.len() >= MAX_STORIES_PER_FEED
+                                || total_bytes >= MAX_TOTAL_PARSED_BYTES
+                            {
+                                if base_stack.last().is_some_and(|(d, _)| *d == ending_depth) {
+                                    base_stack.pop();
+                                }
+                                break;
+                            }
                         }
                         "title" if current_tag == "title" => {
                             item.title = std::mem::take(&mut text_buf);
+                            item.title_already_formatted = false;
                             current_tag.clear();
                         }
                         "link" if current_tag == "link" && kind == FeedKind::Rss => {
@@ -154,16 +434,21 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
                         "description" | "summary" if current_tag == local => {
                             if item.description.is_empty() {
                                 item.description = std::mem::take(&mut text_buf);
+                            } else {
+                                text_buf.clear();
                             }
                             current_tag.clear();
                         }
                         "encoded" | "content" if current_tag == local => {
                             item.content = std::mem::take(&mut text_buf);
+                            item.body_already_formatted = false;
                             current_tag.clear();
                         }
                         "pubdate" | "published" | "updated" | "date" if current_tag == local => {
                             if item.date.is_empty() || local == "pubdate" || local == "published" {
                                 item.date = std::mem::take(&mut text_buf);
+                            } else {
+                                text_buf.clear();
                             }
                             current_tag.clear();
                         }
@@ -181,6 +466,16 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
                         && (kind == FeedKind::Atom || in_channel)
                     {
                         feed_title = clean_single_line(&text_buf);
+                    } else if local == "link"
+                        && current_tag == "link"
+                        && kind == FeedKind::Rss
+                        && in_channel
+                        && feed_link.is_empty()
+                    {
+                        let active_base = base_stack.last().map(|(_, s)| s.as_str());
+                        if let Some(resolved) = resolve_link(&text_buf, active_base) {
+                            feed_link = resolved;
+                        }
                     }
                     if local == "channel" {
                         in_channel = false;
@@ -189,6 +484,10 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
                         current_tag.clear();
                         text_buf.clear();
                     }
+                }
+
+                if base_stack.last().is_some_and(|(d, _)| *d == ending_depth) {
+                    base_stack.pop();
                 }
             }
             Ok(Event::Eof) => break,
@@ -209,8 +508,32 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
 
     Ok(ParsedFeed {
         title: feed_title,
+        link: feed_link,
         stories,
     })
+}
+
+fn field_limit(local_tag: &str) -> usize {
+    match local_tag {
+        "description" | "summary" | "encoded" | "content" => MAX_BODY_BYTES_PER_STORY,
+        _ => MAX_FIELD_BYTES,
+    }
+}
+
+fn push_bounded(buf: &mut String, s: &str, limit: usize) {
+    if buf.len() >= limit {
+        return;
+    }
+    let remaining = limit - buf.len();
+    if s.len() <= remaining {
+        buf.push_str(s);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&s[..end]);
+    }
 }
 
 fn local_name_lower(name: &[u8]) -> String {
@@ -221,34 +544,100 @@ fn local_name_lower(name: &[u8]) -> String {
     String::from_utf8_lossy(slice).to_ascii_lowercase()
 }
 
-fn extract_atom_link(
-    e: &quick_xml::events::BytesStart<'_>,
+fn extract_attr(
+    e: &BytesStart<'_>,
+    target_key: &[u8],
     decoder: quick_xml::Decoder,
 ) -> Option<String> {
-    let mut href = None;
-    let mut rel = None;
     for attr in e.attributes().flatten() {
-        let key = attr.key.as_ref();
-        if key == b"href" {
-            href = attr
-                .decode_and_unescape_value(decoder)
-                .ok()
-                .map(|v| v.into_owned());
-        } else if key == b"rel" {
-            rel = attr
+        if attr.key.as_ref() == target_key {
+            return attr
                 .decode_and_unescape_value(decoder)
                 .ok()
                 .map(|v| v.into_owned());
         }
     }
+    None
+}
+
+fn extract_atom_link(e: &BytesStart<'_>, decoder: quick_xml::Decoder) -> Option<(String, bool)> {
+    let href = extract_attr(e, b"href", decoder)?;
+    let rel = extract_attr(e, b"rel", decoder);
     match rel.as_deref() {
-        None | Some("alternate") => href,
+        None | Some("alternate") => Some((href, true)),
         _ => None,
     }
 }
 
-fn finalize_item(item: &ItemBuf) -> ParsedStory {
-    let raw_body = if !item.content.trim().is_empty() {
+fn extract_atom_feed_link(
+    e: &BytesStart<'_>,
+    decoder: quick_xml::Decoder,
+) -> Option<(String, bool)> {
+    let href = extract_attr(e, b"href", decoder)?;
+    let rel = extract_attr(e, b"rel", decoder);
+    match rel.as_deref() {
+        None | Some("alternate") => Some((href, true)),
+        Some("self") => None,
+        _ => Some((href, false)),
+    }
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for c in chars {
+        if c == ':' {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+fn resolve_link(raw: &str, base: Option<&str>) -> Option<String> {
+    let cleaned = sanitize_text(raw, false);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(direct) = sanitize_url(trimmed) {
+        return Some(direct);
+    }
+    if has_uri_scheme(trimmed) {
+        return None;
+    }
+    let base_url = reqwest::Url::parse(base?).ok()?;
+    let joined = base_url.join(trimmed).ok()?;
+    sanitize_url(joined.as_str())
+}
+
+fn fnv1a_64(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in part.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn finalize_item(
+    item: &ItemBuf,
+    base_url: Option<&str>,
+    seen_synth_guids: &mut HashMap<String, usize>,
+) -> ParsedStory {
+    let use_content = !item.content.trim().is_empty();
+    let raw_body = if use_content {
         &item.content
     } else if !item.description.trim().is_empty() {
         &item.description
@@ -258,30 +647,52 @@ fn finalize_item(item: &ItemBuf) -> ParsedStory {
         "No Description"
     };
 
-    let raw_title = if !item.title.trim().is_empty() {
-        &item.title
+    let body =
+        if item.body_already_formatted && (use_content || !item.description.trim().is_empty()) {
+            normalize_multiline(&sanitize_text(raw_body, true))
+        } else {
+            clean_html(raw_body)
+        };
+
+    let title = if !item.title.trim().is_empty() {
+        if item.title_already_formatted {
+            collapse_spaces_single_line(&sanitize_text(&item.title, false))
+        } else {
+            clean_single_line(&item.title)
+        }
     } else {
-        raw_body
+        clean_single_line(raw_body)
     };
 
-    let title = clean_single_line(raw_title);
-    let body = clean_html(raw_body);
-    let link = sanitize_url(&item.link).unwrap_or_default();
+    let link = resolve_link(&item.link, base_url).unwrap_or_default();
 
-    let guid_src = if !item.guid.trim().is_empty() {
-        item.guid.trim().to_string()
+    let guid = if !item.guid.trim().is_empty() {
+        sanitize_text(item.guid.trim(), false)
     } else if !link.is_empty() {
         link.clone()
     } else {
-        title.clone()
+        let base_synth = format!(
+            "synth:{:016x}",
+            fnv1a_64(&[&title, &body, item.date.trim()])
+        );
+        let count = seen_synth_guids.entry(base_synth.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            base_synth
+        } else {
+            format!("{base_synth}#{count}")
+        }
     };
-    let guid = sanitize_text(&guid_src, false);
 
     let published_at = parse_timestamp(item.date.trim()).unwrap_or(0);
 
     ParsedStory {
         guid,
-        title: if title.is_empty() { "No Title".to_string() } else { title },
+        title: if title.is_empty() {
+            "No Title".to_string()
+        } else {
+            title
+        },
         link,
         body,
         published_at,
@@ -309,7 +720,91 @@ pub fn clean_single_line(s: &str) -> String {
     collapse_spaces_single_line(&flat)
 }
 
-/// Fast single-pass HTML cleaner and terminal sanitizer (no regex).
+fn emit_xhtml_tag(name: &str, is_close: bool, out: &mut String, limit: usize) {
+    let marker = match name {
+        "br" => "\n",
+        "p" => {
+            if is_close {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        }
+        "div" => "\n",
+        "li" => {
+            if is_close {
+                "\n"
+            } else {
+                "\n- "
+            }
+        }
+        "h1" | "h2" | "h3" => {
+            if is_close {
+                "\n\n"
+            } else {
+                ""
+            }
+        }
+        "b" | "strong" => {
+            if is_close {
+                "[/B]"
+            } else {
+                "[B]"
+            }
+        }
+        "i" | "em" => {
+            if is_close {
+                "[/I]"
+            } else {
+                "[I]"
+            }
+        }
+        _ => "",
+    };
+    if !marker.is_empty() {
+        push_bounded(out, marker, limit);
+    }
+}
+
+fn emit_html_tag(tag_raw: &str, out: &mut String) {
+    let tag = tag_raw.trim();
+    let is_close = tag.starts_with('/');
+    let name_part = if is_close { tag[1..].trim_start() } else { tag };
+    let name_end = name_part
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(name_part.len());
+    let name = &name_part[..name_end];
+
+    if name.eq_ignore_ascii_case("br") {
+        out.push('\n');
+    } else if name.eq_ignore_ascii_case("p") {
+        if is_close {
+            out.push('\n');
+        } else {
+            out.push_str("\n\n");
+        }
+    } else if name.eq_ignore_ascii_case("div") {
+        out.push('\n');
+    } else if name.eq_ignore_ascii_case("li") {
+        if is_close {
+            out.push('\n');
+        } else {
+            out.push_str("\n- ");
+        }
+    } else if is_close
+        && (name.eq_ignore_ascii_case("h1")
+            || name.eq_ignore_ascii_case("h2")
+            || name.eq_ignore_ascii_case("h3"))
+    {
+        out.push_str("\n\n");
+    } else if name.eq_ignore_ascii_case("b") || name.eq_ignore_ascii_case("strong") {
+        out.push_str(if is_close { "[/B]" } else { "[B]" });
+    } else if name.eq_ignore_ascii_case("i") || name.eq_ignore_ascii_case("em") {
+        out.push_str(if is_close { "[/I]" } else { "[I]" });
+    }
+}
+
+/// Strictly O(N) single-pass HTML cleaner and terminal sanitizer (no regex).
 pub fn clean_html(s: &str) -> String {
     let decoded = decode_html_entities(s);
     let safe = sanitize_text(&decoded, true);
@@ -320,51 +815,40 @@ pub fn clean_html(s: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some(end_rel) = safe[i + 1..].find('>') {
-                let tag_raw = &safe[i + 1..i + 1 + end_rel];
-                let tag = tag_raw.trim();
-                let is_close = tag.starts_with('/');
-                let name_part = if is_close { tag[1..].trim_start() } else { tag };
-                let name_end = name_part
-                    .find(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .unwrap_or(name_part.len());
-                let name = &name_part[..name_end];
-
-                if name.eq_ignore_ascii_case("br") {
-                    out.push('\n');
-                } else if name.eq_ignore_ascii_case("p") {
-                    if is_close {
-                        out.push('\n');
-                    } else {
-                        out.push_str("\n\n");
+            let mut j = i + 1;
+            let mut found_gt = None;
+            let mut found_lt = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'>' => {
+                        found_gt = Some(j);
+                        break;
                     }
-                } else if name.eq_ignore_ascii_case("div") {
-                    out.push('\n');
-                } else if name.eq_ignore_ascii_case("li") {
-                    if is_close {
-                        out.push('\n');
-                    } else {
-                        out.push_str("\n- ");
+                    b'<' => {
+                        found_lt = Some(j);
+                        break;
                     }
-                } else if is_close
-                    && (name.eq_ignore_ascii_case("h1")
-                        || name.eq_ignore_ascii_case("h2")
-                        || name.eq_ignore_ascii_case("h3"))
-                {
-                    out.push_str("\n\n");
-                } else if name.eq_ignore_ascii_case("b") || name.eq_ignore_ascii_case("strong") {
-                    out.push_str(if is_close { "[/B]" } else { "[B]" });
-                } else if name.eq_ignore_ascii_case("i") || name.eq_ignore_ascii_case("em") {
-                    out.push_str(if is_close { "[/I]" } else { "[I]" });
+                    _ => j += 1,
                 }
-
-                i += end_rel + 2;
+            }
+            if let Some(end) = found_gt {
+                emit_html_tag(&safe[i + 1..end], &mut out);
+                i = end + 1;
                 continue;
+            } else if let Some(next_lt) = found_lt {
+                out.push_str(&safe[i..next_lt]);
+                i = next_lt;
+                continue;
+            } else {
+                out.push_str(&safe[i..]);
+                break;
             }
         }
-        let ch = safe[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'<' {
+            i += 1;
+        }
+        out.push_str(&safe[start..i]);
     }
 
     normalize_multiline(&out)
@@ -432,26 +916,99 @@ mod tests {
 
     #[test]
     fn parses_rss2_atom_and_rss1_rdf() {
-        let rss2 = br#"<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>R2</title><item><guid>g1</guid><title>T1</title><link>http://a.example/1</link><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate><description>short</description><content:encoded><![CDATA[<p>Full <b>body</b></p>]]></content:encoded></item></channel></rss>"#;
+        let rss2 = br#"<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>R2</title><link>http://a.example/</link><item><guid>g1</guid><title>T1</title><link>http://a.example/1</link><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate><description>short</description><content:encoded><![CDATA[<p>Full <b>body</b></p>]]></content:encoded></item></channel></rss>"#;
         let p = parse_feed(rss2).unwrap();
         assert_eq!(p.title, "R2");
+        assert_eq!(p.link, "http://a.example/");
         assert_eq!(p.stories.len(), 1);
         assert_eq!(p.stories[0].body, "Full [B]body[/B]");
         assert_eq!(p.stories[0].published_at, 1704067200);
 
-        let atom = br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>AT</title><entry><id>e1</id><title>A1</title><link href="https://b.example/1"/><updated>2024-01-01T00:00:00Z</updated><content type="html">&lt;p&gt;Hi&lt;/p&gt;</content></entry></feed>"#;
+        let atom = br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>AT</title><link href="https://b.example/"/><entry><id>e1</id><title>A1</title><link href="https://b.example/1"/><updated>2024-01-01T00:00:00Z</updated><content type="html">&lt;p&gt;Hi&lt;/p&gt;</content></entry></feed>"#;
         let p = parse_feed(atom).unwrap();
         assert_eq!(p.title, "AT");
+        assert_eq!(p.link, "https://b.example/");
         assert_eq!(p.stories[0].guid, "e1");
         assert_eq!(p.stories[0].link, "https://b.example/1");
         assert_eq!(p.stories[0].body, "Hi");
 
-        let rdf = br#"<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>RDF</title></channel><item><title>Rdf1</title><link>http://c.example/1</link><dc:date>2024-01-01T00:00:00Z</dc:date><description>Desc</description></item></rdf:RDF>"#;
+        let rdf = br#"<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>RDF</title><link>http://c.example/</link></channel><item><title>Rdf1</title><link>http://c.example/1</link><dc:date>2024-01-01T00:00:00Z</dc:date><description>Desc</description></item></rdf:RDF>"#;
         let p = parse_feed(rdf).unwrap();
         assert_eq!(p.title, "RDF");
+        assert_eq!(p.link, "http://c.example/");
         assert_eq!(p.stories.len(), 1);
         assert_eq!(p.stories[0].title, "Rdf1");
         assert_eq!(p.stories[0].published_at, 1704067200);
+    }
+
+    #[test]
+    fn preserves_atom_xhtml_body_and_resolves_relative_links_with_xml_base() {
+        let atom = br#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.org/blog/">
+  <title>XHTML Feed</title>
+  <link rel="alternate" href="index.html"/>
+  <entry xml:base="2026/">
+    <id>urn:xhtml:1</id>
+    <title>XHTML Article</title>
+    <link href="post.html"/>
+    <updated>2026-01-01T00:00:00Z</updated>
+    <content type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml">
+        <p>Hello <b>world</b> &amp; 1 &lt; 2</p>
+        <p>Second paragraph<br/>next line</p>
+      </div>
+    </content>
+  </entry>
+</feed>"#;
+        let p = parse_feed(atom).unwrap();
+        assert_eq!(p.link, "https://example.org/blog/index.html");
+        assert_eq!(p.stories.len(), 1);
+        assert_eq!(p.stories[0].link, "https://example.org/blog/2026/post.html");
+        assert_eq!(
+            p.stories[0].body,
+            "Hello [B]world[/B] & 1 < 2\n\nSecond paragraph\nnext line"
+        );
+    }
+
+    #[test]
+    fn decodes_windows_1251_text_and_cdata() {
+        let mut xml = b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><rss><channel><title>\xcf\xf0\xe8\xe2\xe5\xf2</title><item><guid>1</guid><title>\xcc\xe8\xf0</title><description><![CDATA[\xd2\xe5\xea\xf1\xf2]]></description></item></channel></rss>".to_vec();
+        let p = parse_feed(&xml).unwrap();
+        assert_eq!(p.title, "Привет");
+        assert_eq!(p.stories[0].title, "Мир");
+        assert_eq!(p.stories[0].body, "Текст");
+        xml.clear();
+    }
+
+    #[test]
+    fn duplicate_titles_without_guid_or_link_do_not_collapse() {
+        let rss = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>Dup</title>
+            <item><title>Same Title</title><description>Body A</description></item>
+            <item><title>Same Title</title><description>Body B</description></item>
+            <item><title>Same Title</title><description>Body A</description></item>
+        </channel></rss>"#;
+        let p = parse_feed(rss).unwrap();
+        assert_eq!(p.stories.len(), 3);
+        assert_ne!(p.stories[0].guid, p.stories[1].guid);
+        assert_ne!(p.stories[0].guid, p.stories[2].guid);
+        assert_ne!(p.stories[1].guid, p.stories[2].guid);
+    }
+
+    #[test]
+    fn clean_html_is_linear_on_unclosed_angle_brackets() {
+        let input = "<".repeat(256 * 1024);
+        let start = Instant::now();
+        let out = clean_html(&input);
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), 256 * 1024);
+        assert!(
+            elapsed.as_millis() < 200,
+            "clean_html took too long: {elapsed:?}"
+        );
+
+        let mixed = format!("{}<b>ok</b>", "<".repeat(64 * 1024));
+        let out_mixed = clean_html(&mixed);
+        assert!(out_mixed.ends_with("[B]ok[/B]"));
     }
 
     #[test]
@@ -459,5 +1016,19 @@ mod tests {
         let input = "<p>Hello <b>World</b></p><br/>This is a <i>test</i> \x1b[31mred.";
         let cleaned = clean_html(input);
         assert_eq!(cleaned, "Hello [B]World[/B]\n\nThis is a [I]test[/I] red.");
+    }
+
+    #[test]
+    fn parse_respects_deadline() {
+        let rss = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>"#.to_vec();
+        let mut buf = rss;
+        for i in 0..500 {
+            buf.extend_from_slice(
+                format!("<item><guid>{i}</guid><title>Item {i}</title></item>").as_bytes(),
+            );
+        }
+        buf.extend_from_slice(b"</channel></rss>");
+        let expired = Instant::now();
+        assert!(parse_feed_with_options(&buf, None, Some(expired)).is_err());
     }
 }
