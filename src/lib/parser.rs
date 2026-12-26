@@ -48,6 +48,8 @@ pub struct ParsedFeed {
     pub link: String,
     /// Parsed stories in feed order.
     pub stories: Vec<ParsedStory>,
+    /// True when parsing stopped early due to configured story/byte limits.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,12 @@ pub fn parse_feed_with_options(
     base_url: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<ParsedFeed> {
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return Err(anyhow!("feed parse timed out"));
+        }
+    }
+
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(false);
     // Allow slightly malformed feeds without failing on missing end tags or entities.
@@ -106,10 +114,11 @@ pub fn parse_feed_with_options(
     let mut kind = FeedKind::Unknown;
     let mut feed_title = String::new();
     let mut feed_link = String::new();
-    let mut feed_link_is_alternate = false;
+    let mut feed_link_rank = 0u8; // 0 = none, 1 = self, 2 = other, 3 = alternate/default
     let mut stories = Vec::new();
     let mut seen_synth_guids: HashMap<String, usize> = HashMap::new();
     let mut total_bytes = 0usize;
+    let mut truncated = false;
 
     let mut depth = 0usize;
     let mut base_stack: Vec<(usize, String)> = Vec::new();
@@ -128,7 +137,7 @@ pub fn parse_feed_with_options(
 
     loop {
         events_seen += 1;
-        if events_seen & 0xff == 0 {
+        if events_seen & 0x3f == 0 {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
                     return Err(anyhow!("feed parse timed out"));
@@ -197,11 +206,11 @@ pub fn parse_feed_with_options(
                                     }
                                 }
                             }
-                        } else if let Some((href, is_alt)) = extract_atom_feed_link(&e, decoder) {
-                            if feed_link.is_empty() || (is_alt && !feed_link_is_alternate) {
+                        } else if let Some((href, rank)) = extract_atom_feed_link(&e, decoder) {
+                            if rank > feed_link_rank {
                                 if let Some(resolved) = resolve_link(&href, active_base) {
                                     feed_link = resolved;
-                                    feed_link_is_alternate = is_alt;
+                                    feed_link_rank = rank;
                                 }
                             }
                         }
@@ -263,7 +272,7 @@ pub fn parse_feed_with_options(
                     continue;
                 }
                 if kind == FeedKind::Atom && local == "link" {
-                    let active_base =
+                    let parent_base =
                         base_stack
                             .last()
                             .map(|(_, s)| s.as_str())
@@ -272,6 +281,9 @@ pub fn parse_feed_with_options(
                             } else {
                                 None
                             });
+                    let link_base = extract_attr(&e, b"xml:base", decoder)
+                        .and_then(|b| resolve_link(&b, parent_base));
+                    let active_base = link_base.as_deref().or(parent_base);
                     if in_item {
                         if let Some((href, _)) = extract_atom_link(&e, decoder) {
                             if item.link.is_empty() {
@@ -280,11 +292,11 @@ pub fn parse_feed_with_options(
                                 }
                             }
                         }
-                    } else if let Some((href, is_alt)) = extract_atom_feed_link(&e, decoder) {
-                        if feed_link.is_empty() || (is_alt && !feed_link_is_alternate) {
+                    } else if let Some((href, rank)) = extract_atom_feed_link(&e, decoder) {
+                        if rank > feed_link_rank {
                             if let Some(resolved) = resolve_link(&href, active_base) {
                                 feed_link = resolved;
-                                feed_link_is_alternate = is_alt;
+                                feed_link_rank = rank;
                             }
                         }
                     }
@@ -386,6 +398,11 @@ pub fn parse_feed_with_options(
                 if in_item {
                     match local.as_str() {
                         "item" | "entry" => {
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    return Err(anyhow!("feed parse timed out"));
+                                }
+                            }
                             if stories.len() < MAX_STORIES_PER_FEED
                                 && total_bytes < MAX_TOTAL_PARSED_BYTES
                             {
@@ -405,6 +422,8 @@ pub fn parse_feed_with_options(
                                     .saturating_add(story.body.len())
                                     .saturating_add(story.link.len());
                                 stories.push(story);
+                            } else {
+                                truncated = true;
                             }
                             in_item = false;
                             current_tag.clear();
@@ -412,6 +431,7 @@ pub fn parse_feed_with_options(
                             if stories.len() >= MAX_STORIES_PER_FEED
                                 || total_bytes >= MAX_TOTAL_PARSED_BYTES
                             {
+                                truncated = true;
                                 if base_stack.last().is_some_and(|(d, _)| *d == ending_depth) {
                                     base_stack.pop();
                                 }
@@ -490,16 +510,26 @@ pub fn parse_feed_with_options(
                     base_stack.pop();
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                if kind != FeedKind::Unknown && !stories.is_empty() {
-                    break;
+            Ok(Event::Eof) => {
+                if kind != FeedKind::Unknown
+                    && (in_item || in_channel || depth > 0 || capture.is_some())
+                {
+                    return Err(anyhow!("unexpected EOF: incomplete XML document"));
                 }
+                break;
+            }
+            Err(e) => {
                 return Err(anyhow!("XML parse error: {e}"));
             }
             _ => {}
         }
         buf.clear();
+    }
+
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return Err(anyhow!("feed parse timed out"));
+        }
     }
 
     if kind == FeedKind::Unknown {
@@ -510,6 +540,7 @@ pub fn parse_feed_with_options(
         title: feed_title,
         link: feed_link,
         stories,
+        truncated,
     })
 }
 
@@ -569,16 +600,13 @@ fn extract_atom_link(e: &BytesStart<'_>, decoder: quick_xml::Decoder) -> Option<
     }
 }
 
-fn extract_atom_feed_link(
-    e: &BytesStart<'_>,
-    decoder: quick_xml::Decoder,
-) -> Option<(String, bool)> {
+fn extract_atom_feed_link(e: &BytesStart<'_>, decoder: quick_xml::Decoder) -> Option<(String, u8)> {
     let href = extract_attr(e, b"href", decoder)?;
     let rel = extract_attr(e, b"rel", decoder);
     match rel.as_deref() {
-        None | Some("alternate") => Some((href, true)),
-        Some("self") => None,
-        _ => Some((href, false)),
+        None | Some("alternate") => Some((href, 3)),
+        Some("self") => Some((href, 2)),
+        _ => Some((href, 1)),
     }
 }
 
