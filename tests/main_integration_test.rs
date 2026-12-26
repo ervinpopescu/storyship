@@ -1,14 +1,20 @@
 use assert_cmd::prelude::*;
 use predicates::prelude::*;
-use std::process::Command;
 use std::fs;
+use std::process::Command;
+use std::time::Duration;
 use tempfile::tempdir;
+
+#[path = "support/feed_server.rs"]
+mod feed_server;
 
 #[test]
 fn test_cli_help() -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = Command::cargo_bin("storyship")?;
     cmd.arg("--help");
-    cmd.assert().success().stdout(predicate::str::contains("Usage: storyship"));
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Usage: storyship"));
     Ok(())
 }
 
@@ -16,7 +22,8 @@ fn test_cli_help() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_main_without_args_fails() -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = Command::cargo_bin("storyship")?;
     // Point to an empty/non-existent config to ensure no URLs are picked up
-    cmd.arg("--config").arg("/tmp/non-existent-config-storyship.toml");
+    cmd.arg("--config")
+        .arg("/tmp/non-existent-config-storyship.toml");
     cmd.assert()
         .failure()
         .stderr(predicate::str::contains("No feed sources provided."));
@@ -27,7 +34,7 @@ async fn test_main_without_args_fails() -> Result<(), Box<dyn std::error::Error>
 async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempdir()?;
     let file_path = temp_dir.path().join("test_feed.xml");
-    
+
     // A minimal valid RSS 2.0 feed
     let rss_content = r#"<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0">
@@ -46,80 +53,184 @@ async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::e
     fs::write(&file_path, rss_content)?;
 
     let mut cmd = Command::cargo_bin("storyship")?;
-    cmd.arg("--file").arg(&file_path);
-    
-    // Check for a log message indicating feed parsing successfuly
+    cmd.arg("--file")
+        .arg(&file_path)
+        .arg("--db")
+        .arg(temp_dir.path().join("test.db"));
+
+    // Check for a log message indicating feed parsing succeeded
     cmd.assert()
         .success()
-        .stderr(predicate::str::contains("Parsing RSS channel with 1 items"))
-        .stderr(predicate::str::contains("Running in test environment, skipping TUI start."));
+        .stderr(predicate::str::contains("Parsing local feed with 1 items"))
+        .stderr(predicate::str::contains(
+            "Running in test environment, skipping TUI start.",
+        ));
     Ok(())
 }
 
 #[tokio::test]
-async fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cmd = Command::cargo_bin("storyship")?;
-    cmd.arg("--get-from-url").arg("https://www.nasa.gov/news-release/feed/");
-    
-    cmd.assert()
-        .success()
-        .stderr(predicate::str::contains("Parsing RSS channel with"))
-        .stderr(predicate::str::contains("Running in test environment, skipping TUI start."));
-    Ok(())
-}
-
-#[tokio::test]
-
-async fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
-
+async fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let temp_dir = tempdir()?;
+    let url = server.url("/feed/1?items=5");
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--get-from-url")
+        .arg(&url)
+        .arg("--db")
+        .arg(temp_dir.path().join("test.db"));
 
+    cmd.assert().success().stderr(predicate::str::contains(
+        "Running in test environment, skipping TUI start.",
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let url = server.url("/feed/2?items=5");
+    let temp_dir = tempdir()?;
     let config_file_path = temp_dir.path().join("config.toml");
 
-    
-
-    let config_content = format!(r#"
-
+    let config_content = format!(
+        r#"
         urls = ["{}"]
-
         upwork_pages = 1
-
         [theme]
-
         highlight_color = "yellow"
-
         border_color = "cyan"
-
         title_color = "cyan"
-
         selected_color = "blue"
-
         high_contrast = false
-
-    "#, "https://www.nasa.gov/news-release/feed/"); // Using a known URL
-
-
+    "#,
+        url
+    );
 
     fs::write(&config_file_path, config_content)?;
 
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--config")
+        .arg(config_file_path.to_str().unwrap())
+        .arg("--db")
+        .arg(temp_dir.path().join("test.db"));
 
-
-    let mut cmd = Command::cargo_bin("storyship").unwrap();
-
-    cmd.arg("--config").arg(config_file_path.to_str().unwrap());
-
-    
-
-    cmd.assert()
-
-        .success()
-
-        .stderr(predicate::str::contains("Parsing RSS channel with"))
-
-        .stderr(predicate::str::contains("Running in test environment, skipping TUI start."));
-
-    
+    cmd.assert().success().stderr(predicate::str::contains(
+        "Running in test environment, skipping TUI start.",
+    ));
 
     Ok(())
+}
 
+#[tokio::test]
+async fn test_offline_without_tty_makes_no_http_requests() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::atomic::Ordering::SeqCst;
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let temp_dir = tempdir()?;
+    let url = server.url("/feed/1?items=3");
+
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--get-from-url")
+        .arg(&url)
+        .arg("--offline")
+        .arg("--db")
+        .arg(temp_dir.path().join("offline.db"));
+
+    cmd.assert().success().stderr(predicate::str::contains(
+        "Offline mode enabled, skipping remote refresh.",
+    ));
+    assert_eq!(server.stats.requests.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_upwork_pages_fetches_multiple_pages() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let temp_dir = tempdir()?;
+    let url = server.url("/feed/1?paging=0;100");
+
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--get-from-url")
+        .arg(&url)
+        .arg("--upwork-pages")
+        .arg("3")
+        .arg("--reload")
+        .arg("--db")
+        .arg(temp_dir.path().join("pages.db"));
+
+    cmd.assert().success();
+    assert_eq!(server.stats.requests.load(SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bare_get_from_url_uses_feed_link_not_story_link(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let feed_server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let story_server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let temp_dir = tempdir()?;
+    let file_path = temp_dir.path().join("local.xml");
+    let rss = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+            <title>Local</title>
+            <link>{}</link>
+            <description>d</description>
+            <item>
+                <title>Story</title>
+                <link>{}</link>
+                <description>body</description>
+            </item>
+        </channel></rss>"#,
+        feed_server.url("/feed/1?items=1"),
+        story_server.url("/feed/2?items=1"),
+    );
+    fs::write(&file_path, rss)?;
+
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--get-from-url")
+        .arg("--file")
+        .arg(&file_path)
+        .arg("--reload")
+        .arg("--db")
+        .arg(temp_dir.path().join("bare.db"));
+
+    cmd.assert().success();
+    assert_eq!(feed_server.stats.requests.load(SeqCst), 1);
+    assert_eq!(story_server.stats.requests.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reload_exits_nonzero_on_sqlite_write_lock() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let temp_dir = tempdir()?;
+    let db = temp_dir.path().join("locked.db");
+    let url = server.url("/feed/1?items=2");
+
+    // Pre-create DB and feed row, then hold an exclusive write lock.
+    let mut store = storyship::store::Store::open(&db)?;
+    store.ensure_feeds(std::slice::from_ref(&url))?;
+    drop(store);
+
+    let locker = rusqlite::Connection::open(&db)?;
+    locker.execute_batch("BEGIN EXCLUSIVE;")?;
+
+    let mut cmd = Command::cargo_bin("storyship")?;
+    cmd.arg("--get-from-url")
+        .arg(&url)
+        .arg("--reload")
+        .arg("--db")
+        .arg(&db);
+
+    cmd.assert().failure().stderr(
+        predicate::str::contains("Failed to commit")
+            .or(predicate::str::contains("database is locked")),
+    );
+    let _ = locker.execute_batch("ROLLBACK;");
+    Ok(())
 }

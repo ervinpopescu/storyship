@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use config::{Config, ConfigError, Environment, File};
+use serde::{Deserialize, Serialize};
 use std::env;
 
 /// Application configuration structure
@@ -55,7 +55,7 @@ impl AppConfig {
     pub fn new(custom_path: Option<&str>) -> Result<Self, ConfigError> {
         let app_name = "storyship";
         let config_name = "config";
-        
+
         let run_mode = env::var("RUN_MODE").unwrap_or_else(|_| "development".into());
 
         let mut builder = Config::builder()

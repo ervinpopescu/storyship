@@ -16,13 +16,14 @@ html-escape = "0.2.13"
 ratatui = "0.26.1"
 regex = { version = "1.10.3" }
 reqwest = "0.11.24"
+hyper = { version = "0.14", default-features = false, features = ["client"] }
 rss = "2.0.7"
 serde_json = "1.0.114"
 tokio = { version = "1.36.0", features = ["full"] }
 url-escape = "0.1.1"
 log = { version = "0.4.21" }
 env_logger = "0.11.2"
-webbrowser = "1.0.6"
+webbrowser = { version = "1.0.6", features = ["hardened"] }
 atom_syndication = "0.12.7"
 serde = { version = "1.0.228", features = ["derive"] }
 confy = "2.0.0"
@@ -30,6 +31,8 @@ config = "0.15.19"
 arboard = "3.6.1"
 is_terminal_polyfill = "1.70.2"
 futures = "0.3.31"
+quick-xml = { version = "0.37", features = ["encoding"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [lib]
 name = "storyship"

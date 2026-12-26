@@ -1,84 +1,90 @@
 use std::{
-    io::{self},
-    panic,
+    io, panic,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableMouseCapture, EnableMouseCapture, KeyCode},
     terminal::{self, size, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
-use reqwest::Client;
 use is_terminal_polyfill::IsTerminal;
+use ratatui::{backend::CrosstermBackend, Terminal};
+use tokio::sync::mpsc;
 
 #[doc(hidden)]
 pub type CrosstermTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stderr>>;
 
 use crate::{
-    app::App,
+    app::{App, DbWriteOp},
     event::{Event, EventHandler},
-    ui,
-    update,
-    channel::{get_channel, parse_channel},
-    consts::DEFAULT_PAGES,
+    fetcher::{spawn_refresh, FetchConfig, FetchEvent},
+    store::Store,
+    ui, update,
 };
 
-/// Representation of a terminal user interface.
-///
-/// It is responsible for setting up the terminal,
-/// initializing the interface and handling the draw events.
+/// Representation of a terminal user interface with automatic cleanup on drop.
 pub struct Tui {
     /// Interface to the Terminal.
     terminal: CrosstermTerminal,
     /// Terminal event handler.
     pub events: EventHandler,
+    entered: bool,
 }
 
 impl Tui {
     /// Constructs a new instance of [`Tui`].
     pub fn new(terminal: CrosstermTerminal, events: EventHandler) -> Self {
-        Self { terminal, events }
+        Self {
+            terminal,
+            events,
+            entered: false,
+        }
     }
 
     /// Initializes the terminal interface.
-    ///
-    /// It enables the raw mode and sets terminal properties.
     pub fn enter(&mut self) -> Result<()> {
         terminal::enable_raw_mode()?;
+        self.entered = true;
         if std::io::stderr().is_terminal() {
-            crossterm::execute!(io::stderr(), EnterAlternateScreen)?;
+            if let Err(e) = crossterm::execute!(io::stderr(), EnterAlternateScreen) {
+                let _ = Self::reset();
+                self.entered = false;
+                return Err(e.into());
+            }
         }
 
-        // Define a custom panic hook to reset the terminal properties.
-        // This way, you won't have your terminal messed up if an unexpected error happens.
         let panic_hook = panic::take_hook();
         panic::set_hook(Box::new(move |panic| {
-            Self::reset().expect("failed to reset the terminal");
+            let _ = Self::reset();
             panic_hook(panic);
         }));
 
-        self.terminal.hide_cursor()?;
-        self.terminal.clear()?;
+        if let Err(e) = self.terminal.hide_cursor() {
+            let _ = Self::reset();
+            self.entered = false;
+            return Err(e.into());
+        }
+        if let Err(e) = self.terminal.clear() {
+            let _ = Self::reset();
+            self.entered = false;
+            return Err(e.into());
+        }
         Ok(())
     }
 
-    /// [`Draw`] the terminal interface by [`rendering`] the widgets.
-    ///
-    /// [`Draw`]: crate::tui::Terminal::draw
-    /// [`rendering`]: crate::ui::render
+    /// Draws the terminal interface by rendering the widgets.
     pub fn draw(&mut self, app: &mut App) -> Result<()> {
         self.terminal.draw(|frame| ui::render(app, frame))?;
         Ok(())
     }
 
-    /// Resets the terminal interface.
-    ///
-    /// This function is also used for the panic hook to revert
-    /// the terminal properties if unexpected errors occur.
     fn reset() -> Result<()> {
-        terminal::disable_raw_mode()?;
-        // Only disable mouse capture if it was enabled (i.e., in a TTY)
+        let _ = terminal::disable_raw_mode();
         if std::io::stderr().is_terminal() {
             crossterm::execute!(io::stderr(), LeaveAlternateScreen, DisableMouseCapture)?;
         } else {
@@ -88,11 +94,12 @@ impl Tui {
     }
 
     /// Exits the terminal interface.
-    ///
-    /// It disables the raw mode and reverts back the terminal properties.
     pub fn exit(&mut self) -> Result<()> {
-        Self::reset()?;
-        self.terminal.show_cursor()?;
+        if self.entered {
+            self.entered = false;
+            let _ = Self::reset();
+            let _ = self.terminal.show_cursor();
+        }
         Ok(())
     }
 
@@ -113,95 +120,435 @@ impl Tui {
     }
 }
 
-/// Initialize [TUI](`Tui`) and execute main loop
+impl Drop for Tui {
+    fn drop(&mut self) {
+        if self.entered {
+            let _ = Self::reset();
+            let _ = self.terminal.show_cursor();
+            self.entered = false;
+        }
+    }
+}
+
+fn spawn_db_writer(
+    db_path: std::path::PathBuf,
+    result_tx: mpsc::UnboundedSender<(DbWriteOp, Result<(), String>)>,
+) -> (
+    mpsc::UnboundedSender<DbWriteOp>,
+    tokio::sync::oneshot::Receiver<()>,
+    Arc<AtomicBool>,
+) {
+    let (op_tx, mut op_rx) = mpsc::unbounded_channel::<DbWriteOp>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_c = cancel.clone();
+    // Use a detached OS thread so Tokio runtime drop never blocks past the exit flush timeout.
+    std::thread::spawn(move || {
+        let mut store_opt = Store::open(&db_path).ok();
+        while let Some(op) = op_rx.blocking_recv() {
+            if cancel_c.load(Ordering::Relaxed) {
+                break;
+            }
+            if store_opt.is_none() {
+                store_opt = Store::open(&db_path).ok();
+            }
+            let res = match store_opt.as_ref() {
+                Some(store) => match &op {
+                    DbWriteOp::SetStoryRead {
+                        story_id, is_read, ..
+                    } => store.set_story_read(*story_id, *is_read),
+                    DbWriteOp::MarkAllRead { feed_ids } => {
+                        store.mark_all_read_in(feed_ids.as_deref())
+                    }
+                }
+                .map_err(|e| e.to_string()),
+                None => Err("failed to open SQLite database for write".to_string()),
+            };
+            let _ = result_tx.send((op, res));
+        }
+        let _ = done_tx.send(());
+    });
+    (op_tx, done_rx, cancel)
+}
+
+fn trigger_background_refresh(app: &mut App<'_>, fetch_tx: &mpsc::UnboundedSender<FetchEvent>) {
+    if app.is_refreshing || app.urls.is_empty() {
+        app.refresh_requested = false;
+        return;
+    }
+    let Some(store) = &app.store else {
+        app.refresh_requested = false;
+        return;
+    };
+    let db_path = store.path().to_path_buf();
+    let targets = app.fetch_targets();
+    if targets.is_empty() {
+        app.refresh_requested = false;
+        return;
+    }
+    app.is_refreshing = true;
+    app.refresh_requested = false;
+    app.refresh_summary = None;
+    let cfg = FetchConfig {
+        upwork_pages: app.upwork_pages,
+        ..Default::default()
+    };
+    let _handle = spawn_refresh(db_path, targets, cfg, fetch_tx.clone());
+}
+
+fn apply_key_batched(
+    app: &mut App<'_>,
+    key_event: crossterm::event::KeyEvent,
+    height: u16,
+    deferred_filter: &mut bool,
+) {
+    if app.input_mode {
+        match key_event.code {
+            KeyCode::Char(c) => {
+                app.input_string.push(c);
+                *deferred_filter = true;
+            }
+            KeyCode::Backspace => {
+                app.input_string.pop();
+                *deferred_filter = true;
+            }
+            _ => {
+                if *deferred_filter {
+                    app.update_filter();
+                    *deferred_filter = false;
+                }
+                update::update_on_key(app, key_event, height);
+            }
+        }
+    } else {
+        update::update_on_key(app, key_event, height);
+    }
+}
+
+/// Drains queued terminal events so fast typing is coalesced without dropping mouse events.
+pub fn drain_queued_events(
+    app: &mut App<'_>,
+    events: &mut EventHandler,
+    width: u16,
+    height: u16,
+    deferred_filter: &mut bool,
+) {
+    while !app.should_quit {
+        match events.try_next() {
+            Some(Event::Key(next_key)) => {
+                apply_key_batched(app, next_key, height, deferred_filter);
+            }
+            Some(Event::Mouse(mouse_event)) => {
+                if *deferred_filter {
+                    app.update_filter();
+                    *deferred_filter = false;
+                }
+                if app.mouse_capture {
+                    update::update_on_mouse(app, mouse_event, width, height);
+                }
+            }
+            Some(Event::Tick) => {
+                let _ = app.tick();
+            }
+            Some(Event::Resize(_, _)) => {}
+            None => break,
+        }
+    }
+}
+
+/// Initialize [TUI](`Tui`) and execute non-blocking main event loop.
 pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
-    // Initialize the terminal user interface.
     let backend = CrosstermBackend::new(std::io::stderr());
     let terminal = Terminal::new(backend)?;
     let events = EventHandler::new(50);
     let mut tui = Tui::new(terminal, events);
     tui.enter()?;
 
-    // Start the main loop.
+    // Keep actual terminal mouse capture state synchronized with status bar indicator.
+    if app.mouse_capture && tui.enable_mouse_capture().is_err() {
+        app.mouse_capture = false;
+    }
+
+    let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel::<FetchEvent>();
+    let (write_res_tx, mut write_res_rx) =
+        mpsc::unbounded_channel::<(DbWriteOp, Result<(), String>)>();
+
+    let (write_tx, write_done, write_cancel) = if let Some(store) = &app.store {
+        app.async_writes = true;
+        let (tx, done, cancel) = spawn_db_writer(store.path().to_path_buf(), write_res_tx);
+        (Some(tx), Some(done), Some(cancel))
+    } else {
+        (None, None, None)
+    };
+
+    // Draw immediately before kicking off background work so startup is < 50 ms.
+    tui.draw(app)?;
+
+    if !app.offline && app.store.is_some() && !app.urls.is_empty() {
+        trigger_background_refresh(app, &fetch_tx);
+    }
+
+    let mut dirty = false;
+    let mut last_seen_new = 0usize;
+
+    let mut in_flight_writes = 0usize;
+    let mut failed_writes: Vec<String> = Vec::new();
+
     while !app.should_quit {
-        // Handle mouse capture toggle
         if app.toggle_mouse_capture {
-            if app.mouse_capture {
-                tui.enable_mouse_capture()?;
+            let res = if app.mouse_capture {
+                tui.enable_mouse_capture()
             } else {
-                tui.disable_mouse_capture()?;
+                tui.disable_mouse_capture()
+            };
+            if res.is_err() {
+                app.mouse_capture = !app.mouse_capture;
             }
             app.toggle_mouse_capture = false;
+            dirty = true;
         }
 
-        // Render the user interface.
-        tui.draw(app)?;
-        // Handle events.
-        let (width, height) = size()?;
-        match tui.events.next().await? {
-            Event::Tick => {
-                app.tick();
+        if app.refresh_requested {
+            trigger_background_refresh(app, &fetch_tx);
+            dirty = true;
+        }
+
+        if let Some(tx) = &write_tx {
+            for op in app.pending_db_writes.drain(..) {
+                if tx.send(op).is_ok() {
+                    in_flight_writes += 1;
+                } else {
+                    failed_writes.push("background writer channel closed".to_string());
+                }
             }
-            Event::Key(key_event) => {
-                update::update_on_key(app, key_event, height);
-                
-                if app.refresh_requested {
-                    let urls = app.urls.clone();
-                    if !urls.is_empty() {
-                         app.is_refreshing = true;
-                         app.refresh_requested = false;
-                         // Force a draw to show the refreshing state
-                         tui.draw(app)?;
+        }
 
-                         // Perform refresh
-                         let client = Client::new();
-                         let pages = app.config.upwork_pages.max(DEFAULT_PAGES);
-                         let mut all_titles = Vec::new();
-                         let mut all_descriptions = Vec::new();
-                         let mut all_links = Vec::new();
-                         let mut all_dates = Vec::new();
-                         let mut all_source_indices = Vec::new();
-                         let mut all_feed_titles = Vec::new();
+        if dirty {
+            tui.draw(app)?;
+            dirty = false;
+        }
 
-                         for (url_idx, url) in urls.iter().enumerate() {
-                             let mut current_feed_title = String::new();
-                             for i in 1..=pages {
-                                 if let Ok(remote_channel) = get_channel(url.clone(), i, &client).await {
-                                     let (f_title, mut t, mut d, mut l, mut dates) = parse_channel(&remote_channel);
-                                     if i == 1 {
-                                         current_feed_title = f_title;
-                                     }
-                                     let count = t.len();
-                                     all_titles.append(&mut t);
-                                     all_descriptions.append(&mut d);
-                                     all_links.append(&mut l);
-                                     all_dates.append(&mut dates);
-                                     all_source_indices.extend(std::iter::repeat(url_idx).take(count));
-                                 }
-                             }
-                             if current_feed_title.is_empty() {
-                                 current_feed_title = url.clone();
-                             }
-                             all_feed_titles.push(current_feed_title);
-                         }
-                         
-                         app.refresh(all_titles, all_descriptions, all_links, all_dates, all_source_indices, all_feed_titles);
-                         app.is_refreshing = false;
-                    } else {
-                        app.refresh_requested = false;
+        tokio::select! {
+            ev = tui.events.next() => {
+                let (width, height) = size()?;
+                match ev? {
+                    Event::Tick => {
+                        if app.tick() {
+                            dirty = true;
+                        }
+                    }
+                    Event::Key(key_event) => {
+                        let mut deferred_filter = false;
+                        apply_key_batched(app, key_event, height, &mut deferred_filter);
+                        drain_queued_events(app, &mut tui.events, width, height, &mut deferred_filter);
+                        if deferred_filter {
+                            app.update_filter();
+                        }
+                        dirty = true;
+                    }
+                    Event::Mouse(mouse_event) => {
+                        if app.mouse_capture {
+                            update::update_on_mouse(app, mouse_event, width, height);
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
                     }
                 }
             }
-            Event::Mouse(mouse_event) => {
-                if app.mouse_capture {
-                    update::update_on_mouse(app, mouse_event, width, height);
+            Some(fev) = fetch_rx.recv() => {
+                match fev {
+                    FetchEvent::BatchApplied(summary) => {
+                        let had_new = summary.new_stories > last_seen_new;
+                        last_seen_new = summary.new_stories;
+                        let commit_err = if summary.commit_errors > 0 {
+                            Some(format!(
+                                "DB write failed ({} feeds): {}",
+                                summary.commit_errors,
+                                summary.commit_error_message.as_deref().unwrap_or("locked")
+                            ))
+                        } else {
+                            None
+                        };
+                        app.refresh_summary = Some(summary);
+                        if had_new || app.total_stories == 0 {
+                            app.reload_from_store(false);
+                        }
+                        if commit_err.is_some() {
+                            app.last_error = commit_err;
+                        }
+                        dirty = true;
+                    }
+                    FetchEvent::Finished(summary) => {
+                        app.is_refreshing = false;
+                        let commit_err = if summary.commit_errors > 0 {
+                            Some(format!(
+                                "DB write failed ({} feeds): {}",
+                                summary.commit_errors,
+                                summary.commit_error_message.as_deref().unwrap_or("locked")
+                            ))
+                        } else {
+                            None
+                        };
+                        app.refresh_summary = Some(summary);
+                        last_seen_new = 0;
+                        app.reload_from_store(false);
+                        if commit_err.is_some() {
+                            app.last_error = commit_err;
+                        }
+                        dirty = true;
+                    }
                 }
             }
-            Event::Resize(_, _) => {}
-        };
+            Some((op, res)) = write_res_rx.recv() => {
+                in_flight_writes = in_flight_writes.saturating_sub(1);
+                if let Err(ref e) = res {
+                    failed_writes.push(e.clone());
+                }
+                app.handle_db_write_result(op, res);
+                dirty = true;
+            }
+        }
     }
 
-    // Exit the user interface.
+    // Restore the terminal FIRST so exit never leaves raw mode stuck while writes finish.
     tui.exit()?;
+
+    // Flush any final pending writes and report failures/unfinished saves on exit.
+    if let Some(tx) = write_tx {
+        for op in app.pending_db_writes.drain(..) {
+            if tx.send(op).is_ok() {
+                in_flight_writes += 1;
+            } else {
+                failed_writes.push("background writer channel closed".to_string());
+            }
+        }
+        drop(tx);
+    }
+    let mut timed_out = false;
+    if let Some(done) = write_done {
+        if tokio::time::timeout(Duration::from_millis(500), done)
+            .await
+            .is_err()
+        {
+            if let Some(cancel) = write_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            timed_out = true;
+        }
+    }
+    while let Ok((op, res)) = write_res_rx.try_recv() {
+        in_flight_writes = in_flight_writes.saturating_sub(1);
+        if let Err(ref e) = res {
+            failed_writes.push(e.clone());
+        }
+        app.handle_db_write_result(op, res);
+    }
+    if timed_out || in_flight_writes > 0 || !failed_writes.is_empty() {
+        let detail = if !failed_writes.is_empty() {
+            failed_writes.join("; ")
+        } else {
+            format!("{in_flight_writes} pending write(s) did not finish before exit")
+        };
+        return Err(anyhow::anyhow!("Failed to save read state: {detail}"));
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn drain_queued_events_does_not_drop_mouse_events() {
+        let mut app = App::new(
+            vec!["A".into(), "B".into()],
+            vec!["d1".into(), "d2".into()],
+            vec!["l1".into(), "l2".into()],
+            vec![None, None],
+            vec![0, 0],
+            vec!["Feed".into()],
+            AppConfig::default(),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Queue a ScrollDown over the middle (Items) pane at (40, 10) inside 120x40.
+        tx.send(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .unwrap();
+        let mut events = EventHandler::from_receiver(rx);
+        let mut deferred = false;
+        drain_queued_events(&mut app, &mut events, 120, 40, &mut deferred);
+        assert_eq!(app.index, 1, "queued mouse scroll event must be processed");
+    }
+
+    #[tokio::test]
+    async fn db_writer_stops_draining_on_cancel_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("writer_cancel.db");
+        let mut store = Store::open(&db).unwrap();
+        let fid = store
+            .ensure_feeds(&["http://example.com/rss".to_string()])
+            .unwrap()[0]
+            .id;
+        store
+            .apply_feed_updates(&[crate::store::FeedUpdate {
+                feed_id: fid,
+                title: Some("F".into()),
+                etag: None,
+                last_modified: None,
+                replace_validators: true,
+                generation: None,
+                error: None,
+                stories: vec![crate::parser::ParsedStory {
+                    guid: "1".into(),
+                    title: "S1".into(),
+                    link: String::new(),
+                    body: "b".into(),
+                    published_at: 1,
+                }],
+            }])
+            .unwrap();
+        let sid = store.query_stories_window(Some(fid), "", 0, 1).unwrap()[0].id;
+        drop(store);
+
+        let locker = rusqlite::Connection::open(&db).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel();
+        let (tx, done, cancel) = spawn_db_writer(db.clone(), res_tx);
+        for i in 0..10 {
+            tx.send(DbWriteOp::SetStoryRead {
+                story_id: sid,
+                is_read: i % 2 == 0,
+                feed_id: fid,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), done)
+                .await
+                .is_err(),
+            "writer should still be blocked under write lock"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let mut count = 0usize;
+        while res_rx.try_recv().is_ok() {
+            count += 1;
+        }
+        let _ = locker.execute_batch("ROLLBACK;");
+        assert!(
+            count <= 2,
+            "canceled writer must stop draining remaining queued ops (saw {count})"
+        );
+    }
 }
