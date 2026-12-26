@@ -42,3 +42,12 @@ pub mod config;
 
 /// sanitizes untrusted feed text and URLs before rendering or opening
 pub mod sanitize;
+
+/// fast streaming RSS 2.0, RSS 1.0 (RDF), and Atom parser
+pub mod parser;
+
+/// SQLite-backed offline storage with WAL mode, FTS5 search, and read state
+pub mod store;
+
+/// parallel background feed fetcher with timeouts and conditional HTTP requests
+pub mod fetcher;

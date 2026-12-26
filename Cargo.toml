@@ -30,6 +30,8 @@ config = "0.15.19"
 arboard = "3.6.1"
 is_terminal_polyfill = "1.70.2"
 futures = "0.3.31"
+quick-xml = "0.37"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [lib]
 name = "storyship"
