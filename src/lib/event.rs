@@ -91,4 +91,9 @@
         pub async fn next(&mut self) -> Result<Event> {
             self.receiver.recv().await.ok_or_else(|| anyhow::anyhow!("event channel closed"))
         }
+
+        /// Non-blocking poll for any already-queued event (used to coalesce key bursts).
+        pub fn try_next(&mut self) -> Option<Event> {
+            self.receiver.try_recv().ok()
+        }
     }

@@ -397,7 +397,7 @@ impl Store {
                          FROM stories_fts
                          JOIN stories s ON s.id = stories_fts.rowid
                          WHERE stories_fts MATCH ?1 AND s.feed_id = ?2
-                         ORDER BY s.published_at DESC, s.id DESC
+                         ORDER BY stories_fts.rowid DESC
                          LIMIT ?3 OFFSET ?4",
                     )?;
                     for r in stmt.query_map(params![fts, fid, lim, off], map_row)? {
@@ -410,7 +410,7 @@ impl Store {
                          FROM stories_fts
                          JOIN stories s ON s.id = stories_fts.rowid
                          WHERE stories_fts MATCH ?1
-                         ORDER BY s.published_at DESC, s.id DESC
+                         ORDER BY stories_fts.rowid DESC
                          LIMIT ?2 OFFSET ?3",
                     )?;
                     for r in stmt.query_map(params![fts, lim, off], map_row)? {
@@ -485,21 +485,27 @@ impl Store {
     }
 }
 
-/// Converts a user search query into a safe FTS5 prefix-match expression.
+/// Converts a user search query into a safe FTS5 query expression.
+/// Uses exact token matching to avoid O(unique_terms) prefix explosions on 100k+ stories;
+/// users may append `*` to a token for explicit prefix matching.
 /// Returns `None` if the query has no alphanumeric tokens (caller falls back to `LIKE`).
 fn build_fts_query(q: &str) -> Option<String> {
     let mut parts = Vec::new();
     let mut token = String::new();
-    for ch in q.chars() {
+    let mut chars = q.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch.is_alphanumeric() || ch == '_' {
             token.push(ch);
-        } else if !token.is_empty() {
+        } else if ch == '*' && !token.is_empty() {
             parts.push(format!("\"{}\"*", token));
+            token.clear();
+        } else if !token.is_empty() {
+            parts.push(format!("\"{}\"", token));
             token.clear();
         }
     }
     if !token.is_empty() {
-        parts.push(format!("\"{}\"*", token));
+        parts.push(format!("\"{}\"", token));
     }
     if parts.is_empty() {
         None

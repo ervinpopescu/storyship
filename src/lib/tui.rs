@@ -166,7 +166,55 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
                         }
                     }
                     Event::Key(key_event) => {
-                        update::update_on_key(app, key_event, height);
+                        let mut deferred_filter = false;
+                        if app.input_mode {
+                            match key_event.code {
+                                crossterm::event::KeyCode::Char(c) => {
+                                    app.input_string.push(c);
+                                    deferred_filter = true;
+                                }
+                                crossterm::event::KeyCode::Backspace => {
+                                    app.input_string.pop();
+                                    deferred_filter = true;
+                                }
+                                _ => update::update_on_key(app, key_event, height),
+                            }
+                        } else {
+                            update::update_on_key(app, key_event, height);
+                        }
+                        // Drain any queued keys from fast typing or paste before querying/redrawing.
+                        while !app.should_quit {
+                            match tui.events.try_next() {
+                                Some(Event::Key(next_key)) => {
+                                    if app.input_mode {
+                                        match next_key.code {
+                                            crossterm::event::KeyCode::Char(c) => {
+                                                app.input_string.push(c);
+                                                deferred_filter = true;
+                                            }
+                                            crossterm::event::KeyCode::Backspace => {
+                                                app.input_string.pop();
+                                                deferred_filter = true;
+                                            }
+                                            _ => {
+                                                if deferred_filter {
+                                                    app.update_filter();
+                                                    deferred_filter = false;
+                                                }
+                                                update::update_on_key(app, next_key, height);
+                                            }
+                                        }
+                                    } else {
+                                        update::update_on_key(app, next_key, height);
+                                    }
+                                }
+                                Some(Event::Resize(_, _)) => {}
+                                _ => break,
+                            }
+                        }
+                        if deferred_filter {
+                            app.update_filter();
+                        }
                         dirty = true;
                     }
                     Event::Mouse(mouse_event) => {
