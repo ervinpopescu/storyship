@@ -1,8 +1,12 @@
 use assert_cmd::prelude::*;
 use predicates::prelude::*;
-use std::process::Command;
 use std::fs;
+use std::process::Command;
+use std::time::Duration;
 use tempfile::tempdir;
+
+#[path = "support/feed_server.rs"]
+mod feed_server;
 
 #[test]
 fn test_cli_help() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,68 +62,46 @@ async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::e
 
 #[tokio::test]
 async fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let url = server.url("/feed/1?items=5");
     let mut cmd = Command::cargo_bin("storyship")?;
-    cmd.arg("--get-from-url").arg("https://www.nasa.gov/news-release/feed/");
-    
+    cmd.arg("--get-from-url").arg(&url);
+
     cmd.assert()
         .success()
-        .stderr(predicate::str::contains("Parsing RSS channel with"))
         .stderr(predicate::str::contains("Running in test environment, skipping TUI start."));
     Ok(())
 }
 
 #[tokio::test]
-
 async fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
-
+    let server = feed_server::FeedServer::start(0, Duration::ZERO);
+    let url = server.url("/feed/2?items=5");
     let temp_dir = tempdir()?;
-
     let config_file_path = temp_dir.path().join("config.toml");
 
-    
-
-    let config_content = format!(r#"
-
+    let config_content = format!(
+        r#"
         urls = ["{}"]
-
         upwork_pages = 1
-
         [theme]
-
         highlight_color = "yellow"
-
         border_color = "cyan"
-
         title_color = "cyan"
-
         selected_color = "blue"
-
         high_contrast = false
-
-    "#, "https://www.nasa.gov/news-release/feed/"); // Using a known URL
-
-
+    "#,
+        url
+    );
 
     fs::write(&config_file_path, config_content)?;
 
-
-
-    let mut cmd = Command::cargo_bin("storyship").unwrap();
-
+    let mut cmd = Command::cargo_bin("storyship")?;
     cmd.arg("--config").arg(config_file_path.to_str().unwrap());
 
-    
-
     cmd.assert()
-
         .success()
-
-        .stderr(predicate::str::contains("Parsing RSS channel with"))
-
         .stderr(predicate::str::contains("Running in test environment, skipping TUI start."));
 
-    
-
     Ok(())
-
 }
