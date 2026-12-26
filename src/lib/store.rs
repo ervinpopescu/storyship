@@ -57,6 +57,8 @@ pub struct FeedUpdate {
     /// When `true`, `etag` and `last_modified` overwrite stored values (including clearing with `None`).
     /// When `false`, only `Some(...)` validator values update stored headers.
     pub replace_validators: bool,
+    /// Optional refresh generation allocated before fetching; superseded updates are rejected.
+    pub generation: Option<i64>,
     /// Optional error message (`None` clears `last_error`).
     pub error: Option<String>,
     /// Stories to upsert (empty on 304 Not Modified or error).
@@ -201,7 +203,8 @@ impl Store {
                         etag TEXT,
                         last_modified TEXT,
                         last_error TEXT,
-                        updated_at INTEGER NOT NULL DEFAULT 0
+                        updated_at INTEGER NOT NULL DEFAULT 0,
+                        refresh_gen INTEGER NOT NULL DEFAULT 0
                     );
 
                     CREATE TABLE IF NOT EXISTS stories (
@@ -245,6 +248,23 @@ impl Store {
                         VALUES (new.id, new.title, new.body);
                     END;
                     ",
+                )
+            })?;
+        }
+
+        // Migrate existing databases created before `refresh_gen` existed.
+        let has_refresh_gen: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('feeds') WHERE name='refresh_gen')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+        if !has_refresh_gen {
+            retry_on_busy(|| {
+                conn.execute(
+                    "ALTER TABLE feeds ADD COLUMN refresh_gen INTEGER NOT NULL DEFAULT 0",
+                    [],
                 )
             })?;
         }
@@ -334,9 +354,42 @@ impl Store {
         Ok(out)
     }
 
+    /// Atomically allocates a monotonic refresh generation for each feed ID before fetching.
+    pub fn allocate_refresh_gens(
+        &mut self,
+        feed_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, i64>> {
+        let mut out = std::collections::HashMap::with_capacity(feed_ids.len());
+        if feed_ids.is_empty() {
+            return Ok(out);
+        }
+        retry_on_busy(|| {
+            out.clear();
+            let tx = self.conn.transaction()?;
+            {
+                let mut bump = tx.prepare_cached(
+                    "UPDATE feeds SET refresh_gen = refresh_gen + 1 WHERE id = ?1",
+                )?;
+                let mut get = tx.prepare_cached("SELECT refresh_gen FROM feeds WHERE id = ?1")?;
+                for &fid in feed_ids {
+                    bump.execute(params![fid])?;
+                    if let Some(gen) = get
+                        .query_row(params![fid], |r| r.get::<_, i64>(0))
+                        .optional()?
+                    {
+                        out.insert(fid, gen);
+                    }
+                }
+            }
+            tx.commit()
+        })?;
+        Ok(out)
+    }
+
     /// Applies a batch of feed updates in a single SQLite transaction, retrying on contention.
     ///
-    /// Returns the number of inserted or corrected stories. Preserves `is_read` on corrections
+    /// Returns the number of inserted or corrected stories. Rejects superseded refresh
+    /// generations, rekeys unambiguous legacy title-only stories in place, preserves `is_read`,
     /// and keeps FTS5 synchronized via triggers.
     pub fn apply_feed_updates(&mut self, updates: &[FeedUpdate]) -> Result<usize> {
         if updates.is_empty() {
@@ -352,14 +405,26 @@ impl Store {
             let mut changed_total = 0usize;
 
             {
+                let mut get_gen =
+                    tx.prepare_cached("SELECT refresh_gen FROM feeds WHERE id = ?1")?;
                 let mut upd_feed = tx.prepare_cached(
                     "UPDATE feeds
                      SET title = COALESCE(NULLIF(?1, ''), title),
                          etag = CASE WHEN ?7 THEN ?2 ELSE COALESCE(?2, etag) END,
                          last_modified = CASE WHEN ?7 THEN ?3 ELSE COALESCE(?3, last_modified) END,
                          last_error = ?4,
-                         updated_at = ?5
+                         updated_at = ?5,
+                         refresh_gen = CASE WHEN ?8 IS NULL THEN refresh_gen + 1 ELSE MAX(refresh_gen, ?8) END
                      WHERE id = ?6",
+                )?;
+                let mut has_guid = tx.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM stories WHERE feed_id = ?1 AND guid = ?2)",
+                )?;
+                let mut find_legacy = tx.prepare_cached(
+                    "SELECT id FROM stories WHERE feed_id = ?1 AND guid = ?2 AND link = ''",
+                )?;
+                let mut rekey_story = tx.prepare_cached(
+                    "UPDATE stories SET guid = ?1, title = ?2, body = ?3, published_at = ?4 WHERE id = ?5",
                 )?;
                 let mut upsert_story = tx.prepare_cached(
                     "INSERT INTO stories (feed_id, guid, title, link, body, published_at)
@@ -376,6 +441,18 @@ impl Store {
                 )?;
 
                 for u in updates {
+                    if let Some(expected_gen) = u.generation {
+                        let stored_gen: Option<i64> = get_gen
+                            .query_row(params![u.feed_id], |r| r.get(0))
+                            .optional()?;
+                        if let Some(cur) = stored_gen {
+                            if cur > expected_gen {
+                                // Superseded by a newer refresh allocation; discard stale result.
+                                continue;
+                            }
+                        }
+                    }
+
                     upd_feed.execute(params![
                         u.title.as_deref(),
                         u.etag.as_deref(),
@@ -384,8 +461,51 @@ impl Store {
                         now,
                         u.feed_id,
                         if u.replace_validators { 1i64 } else { 0i64 },
+                        u.generation,
                     ])?;
+
+                    let explicit_guids: std::collections::HashSet<&str> = u
+                        .stories
+                        .iter()
+                        .filter(|s| !s.guid.starts_with("synth:"))
+                        .map(|s| s.guid.as_str())
+                        .collect();
+                    let mut synth_title_counts: std::collections::HashMap<&str, usize> =
+                        std::collections::HashMap::new();
                     for s in &u.stories {
+                        if s.guid.starts_with("synth:") && s.link.is_empty() {
+                            *synth_title_counts.entry(s.title.as_str()).or_insert(0) += 1;
+                        }
+                    }
+
+                    for s in &u.stories {
+                        // Rekey unambiguous legacy title-based fallback stories in place so read state persists.
+                        if s.guid.starts_with("synth:")
+                            && s.link.is_empty()
+                            && !explicit_guids.contains(s.title.as_str())
+                            && synth_title_counts.get(s.title.as_str()) == Some(&1)
+                        {
+                            let exists: bool = has_guid
+                                .query_row(params![u.feed_id, s.guid], |r| r.get::<_, i64>(0))?
+                                != 0;
+                            if !exists {
+                                let matches: Vec<i64> = find_legacy
+                                    .query_map(params![u.feed_id, s.title], |r| r.get(0))?
+                                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                                if matches.len() == 1 {
+                                    let changed = rekey_story.execute(params![
+                                        s.guid,
+                                        s.title,
+                                        s.body,
+                                        s.published_at,
+                                        matches[0],
+                                    ])?;
+                                    changed_total += changed;
+                                    continue;
+                                }
+                            }
+                        }
+
                         let changed = upsert_story.execute(params![
                             u.feed_id,
                             s.guid,
@@ -404,22 +524,9 @@ impl Store {
         })
     }
 
-    /// Optimization: if `feed_ids` already covers every row in `feeds`, drop the `IN (...)` filter.
+    /// Always preserves the caller's explicit feed-ID predicate (never widens scope on retry).
     fn effective_scope<'a>(&self, feed_ids: Option<&'a [i64]>) -> Result<Option<&'a [i64]>> {
-        let Some(ids) = feed_ids else {
-            return Ok(None);
-        };
-        if ids.is_empty() {
-            return Ok(Some(ids));
-        }
-        let total_feeds: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
-        if total_feeds as usize == ids.len() {
-            Ok(None)
-        } else {
-            Ok(Some(ids))
-        }
+        Ok(feed_ids)
     }
 
     fn push_feed_filter(sql: &mut String, args: &mut Vec<Value>, column: &str, ids: &[i64]) {
@@ -523,8 +630,22 @@ impl Store {
         if q.is_empty() {
             sql.push_str("SELECT id, feed_id, title, link, published_at, is_read FROM stories");
             if let Some(ids) = scope {
+                // Keep the explicit scope filter, but steer SQLite onto idx_stories_pub
+                // instead of sorting all matching rows when scoping over most feeds.
+                let col = if ids.len() > 1 {
+                    let total_feeds: i64 =
+                        self.conn
+                            .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
+                    if (ids.len() as i64).saturating_mul(4) >= total_feeds.saturating_mul(3) {
+                        "+feed_id"
+                    } else {
+                        "feed_id"
+                    }
+                } else {
+                    "feed_id"
+                };
                 sql.push_str(" WHERE ");
-                Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
+                Self::push_feed_filter(&mut sql, &mut args, col, ids);
             }
             sql.push_str(" ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?");
         } else if let Some(fts) = build_fts_query(q) {
@@ -722,15 +843,16 @@ impl Store {
 /// Converts a user search query into a safe FTS5 query expression.
 /// Uses exact token matching to avoid O(unique_terms) prefix explosions on 100k+ stories;
 /// users may append `*` to a token for explicit prefix matching.
-/// Returns `None` if the query has no alphanumeric tokens (caller falls back to escaped `LIKE`).
+/// Returns `None` when the query contains literal LIKE characters (`%`, `_`) or has no
+/// alphanumeric tokens (caller falls back to escaped `LIKE`).
 fn build_fts_query(q: &str) -> Option<String> {
-    if !q.chars().any(|c| c.is_alphanumeric()) {
+    if q.contains('%') || q.contains('_') || !q.chars().any(|c| c.is_alphanumeric()) {
         return None;
     }
     let mut parts = Vec::new();
     let mut token = String::new();
     for ch in q.chars() {
-        if ch.is_alphanumeric() || (ch == '_' && !token.is_empty()) {
+        if ch.is_alphanumeric() {
             token.push(ch);
         } else if ch == '*' && !token.is_empty() {
             parts.push(format!("\"{}\"*", token));
@@ -775,6 +897,7 @@ mod tests {
                     etag: Some("\"v1\"".to_string()),
                     last_modified: None,
                     replace_validators: true,
+                    generation: None,
                     error: None,
                     stories: vec![
                         ParsedStory {
@@ -841,6 +964,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: vec![ParsedStory {
                     guid: "g1".into(),
@@ -861,6 +985,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: vec![ParsedStory {
                     guid: "g1".into(),
@@ -897,6 +1022,7 @@ mod tests {
                 etag: Some("\"old\"".into()),
                 last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: Vec::new(),
             }])
@@ -910,6 +1036,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: false,
+                generation: None,
                 error: Some("HTTP 500".into()),
                 stories: Vec::new(),
             }])
@@ -926,6 +1053,7 @@ mod tests {
                 etag: Some("\"new\"".into()),
                 last_modified: None,
                 replace_validators: false,
+                generation: None,
                 error: None,
                 stories: Vec::new(),
             }])
@@ -946,6 +1074,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: Vec::new(),
             }])
@@ -971,6 +1100,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: vec![
                     ParsedStory {
@@ -1025,6 +1155,7 @@ mod tests {
                     etag: None,
                     last_modified: None,
                     replace_validators: true,
+                    generation: None,
                     error: None,
                     stories: vec![ParsedStory {
                         guid: "a1".into(),
@@ -1040,6 +1171,7 @@ mod tests {
                     etag: None,
                     last_modified: None,
                     replace_validators: true,
+                    generation: None,
                     error: None,
                     stories: vec![ParsedStory {
                         guid: "b1".into(),
@@ -1064,5 +1196,69 @@ mod tests {
         let after = store.list_feeds().unwrap();
         assert_eq!(after[0].unread_count, 0);
         assert_eq!(after[1].unread_count, 1, "feed B must stay unread");
+    }
+
+    #[test]
+    fn finding_02_rejects_superseded_refresh_generation() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("gen.db")).unwrap();
+        let fid = store
+            .ensure_feeds(&["http://example.com/rss".to_string()])
+            .unwrap()[0]
+            .id;
+
+        let gen1 = store.allocate_refresh_gens(&[fid]).unwrap()[&fid];
+        let gen2 = store.allocate_refresh_gens(&[fid]).unwrap()[&fid];
+        assert!(gen2 > gen1);
+
+        // Newer refresh commits first.
+        store
+            .apply_feed_updates(&[FeedUpdate {
+                feed_id: fid,
+                title: Some("New Feed".into()),
+                etag: Some("\"v2\"".into()),
+                last_modified: None,
+                replace_validators: true,
+                generation: Some(gen2),
+                error: None,
+                stories: vec![ParsedStory {
+                    guid: "g1".into(),
+                    title: "Corrected Title".into(),
+                    link: "http://example.com/1".into(),
+                    body: "new body".into(),
+                    published_at: 100,
+                }],
+            }])
+            .unwrap();
+
+        // Older delayed refresh arrives later and MUST be ignored.
+        let changed = store
+            .apply_feed_updates(&[FeedUpdate {
+                feed_id: fid,
+                title: Some("Old Feed".into()),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                replace_validators: true,
+                generation: Some(gen1),
+                error: None,
+                stories: vec![ParsedStory {
+                    guid: "g1".into(),
+                    title: "Stale Title".into(),
+                    link: "http://example.com/1".into(),
+                    body: "old body".into(),
+                    published_at: 100,
+                }],
+            }])
+            .unwrap();
+        assert_eq!(changed, 0);
+        let feed = store.list_feeds().unwrap().pop().unwrap();
+        assert_eq!(feed.title, "New Feed");
+        assert_eq!(feed.etag.as_deref(), Some("\"v2\""));
+        let story = store
+            .query_stories_window(Some(fid), "", 0, 10)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(story.title, "Corrected Title");
     }
 }

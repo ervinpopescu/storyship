@@ -133,6 +133,7 @@ async fn not_modified_clears_stale_error_and_hostile_200_without_etag_clears_val
             etag: None,
             last_modified: None,
             replace_validators: false,
+            generation: None,
             error: Some("HTTP 500".into()),
             stories: Vec::new(),
         }])
@@ -165,6 +166,7 @@ async fn not_modified_clears_stale_error_and_hostile_200_without_etag_clears_val
             etag: Some("\"stale\"".into()),
             last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
             replace_validators: true,
+            generation: None,
             error: None,
             stories: Vec::new(),
         }])

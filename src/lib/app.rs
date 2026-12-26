@@ -298,7 +298,27 @@ impl<'a> App<'a> {
         let feeds = if urls.is_empty() {
             store.list_feeds()?
         } else {
-            store.ensure_feeds(&urls)?
+            // Read-only lookup first so cached / --offline startup never stalls on a write lock.
+            let existing = store.list_feeds_for_urls(&urls)?;
+            let existing_urls: std::collections::HashSet<&str> =
+                existing.iter().map(|f| f.url.as_str()).collect();
+            let missing: Vec<String> = urls
+                .iter()
+                .filter(|u| !existing_urls.contains(u.as_str()))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                existing
+            } else {
+                match store.ensure_feeds(&missing) {
+                    Ok(_) => store.list_feeds_for_urls(&urls)?,
+                    Err(e) if offline && !existing.is_empty() => {
+                        log::warn!("could not insert missing feeds while offline: {e}");
+                        existing
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
         let feed_titles = feeds.iter().map(|f| f.title.clone()).collect();
 
@@ -1185,6 +1205,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: true,
+                generation: None,
                 error: None,
                 stories: vec![ParsedStory {
                     guid: "alpha".into(),
@@ -1208,6 +1229,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 replace_validators: false,
+                generation: None,
                 error: None,
                 stories: vec![ParsedStory {
                     guid: "bravo".into(),
@@ -1252,6 +1274,7 @@ mod tests {
                     etag: None,
                     last_modified: None,
                     replace_validators: true,
+                    generation: None,
                     error: None,
                     stories: vec![ParsedStory {
                         guid: "old1".into(),
@@ -1267,6 +1290,7 @@ mod tests {
                     etag: None,
                     last_modified: None,
                     replace_validators: true,
+                    generation: None,
                     error: None,
                     stories: vec![ParsedStory {
                         guid: "act1".into(),
