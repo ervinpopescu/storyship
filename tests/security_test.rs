@@ -31,8 +31,14 @@ async fn hostile_feed_strips_all_terminal_escapes_and_unsafe_urls() {
         .expect("parse hostile RSS feed");
     let (feed_title, titles, descriptions, links, _) = parse_channel(&ch);
 
-    assert!(!has_unsafe_chars(&feed_title, false), "unsafe feed_title: {feed_title:?}");
-    assert!(!feed_title.contains("pwned"), "OSC title payload leaked: {feed_title:?}");
+    assert!(
+        !has_unsafe_chars(&feed_title, false),
+        "unsafe feed_title: {feed_title:?}"
+    );
+    assert!(
+        !feed_title.contains("pwned"),
+        "OSC title payload leaked: {feed_title:?}"
+    );
 
     assert_eq!(titles.len(), 2);
     for t in &titles {
@@ -49,5 +55,8 @@ async fn hostile_feed_strips_all_terminal_escapes_and_unsafe_urls() {
     assert!(descriptions[0].contains("[B]bold[/B]"));
 
     assert_eq!(links[0], "", "file:// URL must be rejected");
-    assert_eq!(links[1], "http://ok.example/", "ESC sequence in URL must be stripped");
+    assert_eq!(
+        links[1], "http://ok.example/",
+        "ESC sequence in URL must be stripped"
+    );
 }

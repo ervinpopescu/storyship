@@ -85,7 +85,10 @@ fn handle(stream: TcpStream, stats: &Stats, latency: Duration) -> std::io::Resul
     let mut parts = path.trim_start_matches('/').split('/');
     let kind = parts.next().unwrap_or("");
     let n: u64 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let items = query.strip_prefix("items=").and_then(|v| v.parse().ok()).unwrap_or(100);
+    let items = query
+        .strip_prefix("items=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
 
     if kind == "stats" {
         let body = format!(
@@ -98,7 +101,12 @@ fn handle(stream: TcpStream, stats: &Stats, latency: Duration) -> std::io::Resul
         return respond(stream, "200 OK", "", body.as_bytes());
     }
     if kind == "reset" {
-        for counter in [&stats.requests, &stats.not_modified, &stats.bytes, &stats.max_active] {
+        for counter in [
+            &stats.requests,
+            &stats.not_modified,
+            &stats.bytes,
+            &stats.max_active,
+        ] {
             counter.store(0, SeqCst);
         }
         return respond(stream, "200 OK", "", b"ok\n");
@@ -116,10 +124,19 @@ fn handle(stream: TcpStream, stats: &Stats, latency: Duration) -> std::io::Resul
             let etag = format!("\"{n}-{extra}\"");
             if validator.as_deref() == Some(&etag) {
                 stats.not_modified.fetch_add(1, SeqCst);
-                return respond(stream, "304 Not Modified", &format!("ETag: {etag}\r\n"), b"");
+                return respond(
+                    stream,
+                    "304 Not Modified",
+                    &format!("ETag: {etag}\r\n"),
+                    b"",
+                );
             }
             let items = if kind == "huge" { 20_000 } else { items };
-            ("200 OK", format!("ETag: {etag}\r\n"), feed(n, items, extra).into_bytes())
+            (
+                "200 OK",
+                format!("ETag: {etag}\r\n"),
+                feed(n, items, extra).into_bytes(),
+            )
         }
         // Accepts the request and never answers.
         "slow" => {
@@ -152,12 +169,7 @@ fn handle(stream: TcpStream, stats: &Stats, latency: Duration) -> std::io::Resul
     respond(stream, status, &headers, &body)
 }
 
-fn respond(
-    mut stream: TcpStream,
-    status: &str,
-    headers: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
+fn respond(mut stream: TcpStream, status: &str, headers: &str, body: &[u8]) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -204,14 +216,74 @@ const HOSTILE: &str = "<?xml version=\"1.0\"?><rss><channel>\
 </channel></rss>";
 
 const WORDS: &[&str] = &[
-    "the", "of", "and", "to", "in", "a", "is", "that", "for", "with", "on", "as", "it", "was",
-    "release", "kernel", "network", "city", "council", "study", "energy", "market", "engine",
-    "garden", "history", "compiler", "protocol", "museum", "climate", "language", "memory",
-    "storage", "browser", "security", "update", "design", "research", "company", "people",
-    "river", "mountain", "science", "public", "system", "report", "project", "library", "water",
-    "music", "theory", "model", "problem", "question", "answer", "machine", "window", "morning",
-    "evening", "travel", "coffee", "bridge", "signal", "pattern", "structure", "caf\u{e9}",
-    "na\u{ef}ve", "\u{6771}\u{4eac}", "stra\u{df}e",
+    "the",
+    "of",
+    "and",
+    "to",
+    "in",
+    "a",
+    "is",
+    "that",
+    "for",
+    "with",
+    "on",
+    "as",
+    "it",
+    "was",
+    "release",
+    "kernel",
+    "network",
+    "city",
+    "council",
+    "study",
+    "energy",
+    "market",
+    "engine",
+    "garden",
+    "history",
+    "compiler",
+    "protocol",
+    "museum",
+    "climate",
+    "language",
+    "memory",
+    "storage",
+    "browser",
+    "security",
+    "update",
+    "design",
+    "research",
+    "company",
+    "people",
+    "river",
+    "mountain",
+    "science",
+    "public",
+    "system",
+    "report",
+    "project",
+    "library",
+    "water",
+    "music",
+    "theory",
+    "model",
+    "problem",
+    "question",
+    "answer",
+    "machine",
+    "window",
+    "morning",
+    "evening",
+    "travel",
+    "coffee",
+    "bridge",
+    "signal",
+    "pattern",
+    "structure",
+    "caf\u{e9}",
+    "na\u{ef}ve",
+    "\u{6771}\u{4eac}",
+    "stra\u{df}e",
 ];
 
 struct Rng(u64);
@@ -255,7 +327,10 @@ pub fn feed(n: u64, items: u64, extra: u64) -> String {
             rng.words(&mut body, 25);
             body.push_str(" <b>");
             rng.words(&mut body, 2);
-            let _ = write!(body, "</b> &amp; <a href=\"http://site{n}.example/{i}/{p}\">");
+            let _ = write!(
+                body,
+                "</b> &amp; <a href=\"http://site{n}.example/{i}/{p}\">"
+            );
             rng.words(&mut body, 3);
             body.push_str("</a>.</p>\n<p>");
         }

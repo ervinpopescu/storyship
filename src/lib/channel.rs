@@ -24,16 +24,19 @@ pub async fn get_channel(
     client: &Client,
 ) -> Result<UnifiedChannel, Box<dyn Error>> {
     let mut url = Url::parse(&url)?;
-    
+
     // Only apply Upwork-specific paging if the query parameter exists
     let mut query_pairs: HashMap<String, String> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-        
+
     if query_pairs.contains_key("paging") {
-        query_pairs.insert("paging".to_string(), format!("{};{}", (page - 1) * PAGING_MAX, (page) * PAGING_MAX));
-        
+        query_pairs.insert(
+            "paging".to_string(),
+            format!("{};{}", (page - 1) * PAGING_MAX, (page) * PAGING_MAX),
+        );
+
         url.query_pairs_mut().clear();
         for (key, value) in query_pairs.iter() {
             url.query_pairs_mut().append_pair(key, value);
@@ -42,13 +45,13 @@ pub async fn get_channel(
 
     let response = client.get(url.clone()).send().await?;
     let bytes = response.bytes().await?;
-    
+
     // Try RSS first
     if let Ok(channel) = Channel::read_from(&bytes[..]) {
         log::info!("Detected RSS feed");
         return Ok(UnifiedChannel::Rss(channel));
     }
-    
+
     // Try Atom
     if let Ok(feed) = Feed::read_from(&bytes[..]) {
         log::info!("Detected Atom feed");
@@ -59,7 +62,15 @@ pub async fn get_channel(
 }
 
 /// parse channel and return a `(feed_title, titles, descriptions, links, dates)` [`tuple`]
-pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<String>, Vec<String>, Vec<Option<String>>) {
+pub fn parse_channel(
+    channel: &UnifiedChannel,
+) -> (
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<Option<String>>,
+) {
     let mut titles = Vec::new();
     let mut descriptions = Vec::new();
     let mut links = Vec::new();
@@ -70,10 +81,18 @@ pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<Stri
         UnifiedChannel::Rss(channel) => {
             log::info!("Parsing RSS channel with {} items", channel.items().len());
             for item in channel.items() {
-                let title = item.title().or(item.description()).unwrap_or("No Title").to_string();
+                let title = item
+                    .title()
+                    .or(item.description())
+                    .unwrap_or("No Title")
+                    .to_string();
                 titles.push(clean_single_line(&title, &re));
 
-                let desc = item.description().or(item.title()).unwrap_or("No Description").to_string();
+                let desc = item
+                    .description()
+                    .or(item.title())
+                    .unwrap_or("No Description")
+                    .to_string();
                 descriptions.push(clean_string(&desc, &re));
 
                 links.push(item.link().and_then(sanitize_url).unwrap_or_default());
@@ -87,9 +106,14 @@ pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<Stri
                 let title = entry.title().to_string();
                 titles.push(clean_single_line(&title, &re));
 
-                let desc = entry.summary()
+                let desc = entry
+                    .summary()
                     .map(|s| s.to_string())
-                    .or_else(|| entry.content().and_then(|c| c.value().map(|v| v.to_string())))
+                    .or_else(|| {
+                        entry
+                            .content()
+                            .and_then(|c| c.value().map(|v| v.to_string()))
+                    })
                     .unwrap_or_else(|| "No Description".to_string());
                 descriptions.push(clean_string(&desc, &re));
 
@@ -100,7 +124,9 @@ pub fn parse_channel(channel: &UnifiedChannel) -> (String, Vec<String>, Vec<Stri
                         .and_then(|l| sanitize_url(l.href()))
                         .unwrap_or_default(),
                 );
-                let date = entry.published().or_else(|| Some(entry.updated()))
+                let date = entry
+                    .published()
+                    .or_else(|| Some(entry.updated()))
                     .map(|d| d.to_rfc3339());
                 dates.push(date);
             }
@@ -121,7 +147,7 @@ fn clean_string(s: &str, re_whitespace: &Regex) -> String {
     let decoded = decode_html_entities(s);
     // Sanitize after entity decoding so numeric/named entities (e.g. &#27;) cannot smuggle escapes.
     let decoded = sanitize_text(&decoded, true);
-    
+
     // Replace block tags with newlines
     let s = decoded
         .replace("<br>", "\n")
@@ -151,11 +177,12 @@ fn clean_string(s: &str, re_whitespace: &Regex) -> String {
     // Remove remaining HTML tags
     let re_html = Regex::new(r"<[^>]*>").unwrap();
     let no_html = re_html.replace_all(&s, "");
-    
+
     // Normalize spaces but preserve newlines
-    let lines: Vec<String> = no_html.lines().map(|line| {
-        re_whitespace.replace_all(line.trim(), " ").to_string()
-    }).collect();
+    let lines: Vec<String> = no_html
+        .lines()
+        .map(|line| re_whitespace.replace_all(line.trim(), " ").to_string())
+        .collect();
 
     let mut result = lines.join("\n");
     // Remove excessive newlines
@@ -248,4 +275,3 @@ mod tests {
         handle_errors(Box::new(Outer(Inner)));
     }
 }
-

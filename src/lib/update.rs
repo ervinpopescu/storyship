@@ -197,16 +197,17 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                     Constraint::Length(1),
                 ])
                 .split(size);
-            let content_chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(app.feeds_width_percentage),
-                    Constraint::Percentage(app.items_width_percentage),
-                    Constraint::Percentage(
-                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
-                    ),
-                ])
-                .split(chunks[1]);
+            let content_chunks =
+                Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Percentage(app.feeds_width_percentage),
+                        Constraint::Percentage(app.items_width_percentage),
+                        Constraint::Percentage(100u16.saturating_sub(
+                            app.feeds_width_percentage + app.items_width_percentage,
+                        )),
+                    ])
+                    .split(chunks[1]);
 
             if mouse_event.column < content_chunks[0].right() {
                 let total_feeds = app.feed_count() + 1;
@@ -230,16 +231,17 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                     Constraint::Length(1),
                 ])
                 .split(size);
-            let content_chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(app.feeds_width_percentage),
-                    Constraint::Percentage(app.items_width_percentage),
-                    Constraint::Percentage(
-                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
-                    ),
-                ])
-                .split(chunks[1]);
+            let content_chunks =
+                Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Percentage(app.feeds_width_percentage),
+                        Constraint::Percentage(app.items_width_percentage),
+                        Constraint::Percentage(100u16.saturating_sub(
+                            app.feeds_width_percentage + app.items_width_percentage,
+                        )),
+                    ])
+                    .split(chunks[1]);
 
             if mouse_event.column < content_chunks[0].right() {
                 let total_feeds = app.feed_count() + 1;
@@ -268,16 +270,17 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 ])
                 .split(size);
 
-            let content_chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(app.feeds_width_percentage),
-                    Constraint::Percentage(app.items_width_percentage),
-                    Constraint::Percentage(
-                        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
-                    ),
-                ])
-                .split(chunks[1]);
+            let content_chunks =
+                Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Percentage(app.feeds_width_percentage),
+                        Constraint::Percentage(app.items_width_percentage),
+                        Constraint::Percentage(100u16.saturating_sub(
+                            app.feeds_width_percentage + app.items_width_percentage,
+                        )),
+                    ])
+                    .split(chunks[1]);
 
             let feeds_chunk = content_chunks[0];
             let middle_container_chunk = content_chunks[1];
@@ -316,7 +319,8 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 if mouse_event.row >= list_top
                     && mouse_event.row < feeds_chunk.bottom().saturating_sub(1)
                 {
-                    let clicked_row = app.feed_scroll_offset + (mouse_event.row - list_top) as usize;
+                    let clicked_row =
+                        app.feed_scroll_offset + (mouse_event.row - list_top) as usize;
                     if clicked_row < app.feed_count() + 1 {
                         app.selected_feed = clicked_row;
                         app.feed_list_state.select(Some(app.selected_feed));
@@ -345,7 +349,8 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 if mouse_event.row >= list_top
                     && mouse_event.row < items_chunk.bottom().saturating_sub(1)
                 {
-                    let clicked_row = app.item_scroll_offset + (mouse_event.row - list_top) as usize;
+                    let clicked_row =
+                        app.item_scroll_offset + (mouse_event.row - list_top) as usize;
                     if clicked_row < app.visible_story_count() {
                         app.select_index(clicked_row);
                     }
