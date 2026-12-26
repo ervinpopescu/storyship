@@ -1,4 +1,11 @@
-use std::{io, panic, time::Duration};
+use std::{
+    io, panic,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::Result;
 use crossterm::{
@@ -128,12 +135,20 @@ fn spawn_db_writer(
     result_tx: mpsc::UnboundedSender<(DbWriteOp, Result<(), String>)>,
 ) -> (
     mpsc::UnboundedSender<DbWriteOp>,
-    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    Arc<AtomicBool>,
 ) {
     let (op_tx, mut op_rx) = mpsc::unbounded_channel::<DbWriteOp>();
-    let handle = tokio::task::spawn_blocking(move || {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_c = cancel.clone();
+    // Use a detached OS thread so Tokio runtime drop never blocks past the exit flush timeout.
+    std::thread::spawn(move || {
         let mut store_opt = Store::open(&db_path).ok();
         while let Some(op) = op_rx.blocking_recv() {
+            if cancel_c.load(Ordering::Relaxed) {
+                break;
+            }
             if store_opt.is_none() {
                 store_opt = Store::open(&db_path).ok();
             }
@@ -151,8 +166,9 @@ fn spawn_db_writer(
             };
             let _ = result_tx.send((op, res));
         }
+        let _ = done_tx.send(());
     });
-    (op_tx, handle)
+    (op_tx, done_rx, cancel)
 }
 
 fn trigger_background_refresh(app: &mut App<'_>, fetch_tx: &mpsc::UnboundedSender<FetchEvent>) {
@@ -257,12 +273,12 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
     let (write_res_tx, mut write_res_rx) =
         mpsc::unbounded_channel::<(DbWriteOp, Result<(), String>)>();
 
-    let (write_tx, write_handle) = if let Some(store) = &app.store {
+    let (write_tx, write_done, write_cancel) = if let Some(store) = &app.store {
         app.async_writes = true;
-        let (tx, h) = spawn_db_writer(store.path().to_path_buf(), write_res_tx);
-        (Some(tx), Some(h))
+        let (tx, done, cancel) = spawn_db_writer(store.path().to_path_buf(), write_res_tx);
+        (Some(tx), Some(done), Some(cancel))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Draw immediately before kicking off background work so startup is < 50 ms.
@@ -274,6 +290,9 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
 
     let mut dirty = false;
     let mut last_seen_new = 0usize;
+
+    let mut in_flight_writes = 0usize;
+    let mut failed_writes: Vec<String> = Vec::new();
 
     while !app.should_quit {
         if app.toggle_mouse_capture {
@@ -296,7 +315,11 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
 
         if let Some(tx) = &write_tx {
             for op in app.pending_db_writes.drain(..) {
-                let _ = tx.send(op);
+                if tx.send(op).is_ok() {
+                    in_flight_writes += 1;
+                } else {
+                    failed_writes.push("background writer channel closed".to_string());
+                }
             }
         }
 
@@ -379,24 +402,58 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
                 }
             }
             Some((op, res)) = write_res_rx.recv() => {
+                in_flight_writes = in_flight_writes.saturating_sub(1);
+                if let Err(ref e) = res {
+                    failed_writes.push(e.clone());
+                }
                 app.handle_db_write_result(op, res);
                 dirty = true;
             }
         }
     }
 
-    // Flush any final pending writes on clean exit (bounded so a locked DB cannot hang quit).
+    // Restore the terminal FIRST so exit never leaves raw mode stuck while writes finish.
+    tui.exit()?;
+
+    // Flush any final pending writes and report failures/unfinished saves on exit.
     if let Some(tx) = write_tx {
         for op in app.pending_db_writes.drain(..) {
-            let _ = tx.send(op);
+            if tx.send(op).is_ok() {
+                in_flight_writes += 1;
+            } else {
+                failed_writes.push("background writer channel closed".to_string());
+            }
         }
         drop(tx);
     }
-    if let Some(h) = write_handle {
-        let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+    let mut timed_out = false;
+    if let Some(done) = write_done {
+        if tokio::time::timeout(Duration::from_millis(500), done)
+            .await
+            .is_err()
+        {
+            if let Some(cancel) = write_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            timed_out = true;
+        }
+    }
+    while let Ok((op, res)) = write_res_rx.try_recv() {
+        in_flight_writes = in_flight_writes.saturating_sub(1);
+        if let Err(ref e) = res {
+            failed_writes.push(e.clone());
+        }
+        app.handle_db_write_result(op, res);
+    }
+    if timed_out || in_flight_writes > 0 || !failed_writes.is_empty() {
+        let detail = if !failed_writes.is_empty() {
+            failed_writes.join("; ")
+        } else {
+            format!("{in_flight_writes} pending write(s) did not finish before exit")
+        };
+        return Err(anyhow::anyhow!("Failed to save read state: {detail}"));
     }
 
-    tui.exit()?;
     Ok(())
 }
 
@@ -430,5 +487,68 @@ mod tests {
         let mut deferred = false;
         drain_queued_events(&mut app, &mut events, 120, 40, &mut deferred);
         assert_eq!(app.index, 1, "queued mouse scroll event must be processed");
+    }
+
+    #[tokio::test]
+    async fn db_writer_stops_draining_on_cancel_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("writer_cancel.db");
+        let mut store = Store::open(&db).unwrap();
+        let fid = store
+            .ensure_feeds(&["http://example.com/rss".to_string()])
+            .unwrap()[0]
+            .id;
+        store
+            .apply_feed_updates(&[crate::store::FeedUpdate {
+                feed_id: fid,
+                title: Some("F".into()),
+                etag: None,
+                last_modified: None,
+                replace_validators: true,
+                generation: None,
+                error: None,
+                stories: vec![crate::parser::ParsedStory {
+                    guid: "1".into(),
+                    title: "S1".into(),
+                    link: String::new(),
+                    body: "b".into(),
+                    published_at: 1,
+                }],
+            }])
+            .unwrap();
+        let sid = store.query_stories_window(Some(fid), "", 0, 1).unwrap()[0].id;
+        drop(store);
+
+        let locker = rusqlite::Connection::open(&db).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel();
+        let (tx, done, cancel) = spawn_db_writer(db.clone(), res_tx);
+        for i in 0..10 {
+            tx.send(DbWriteOp::SetStoryRead {
+                story_id: sid,
+                is_read: i % 2 == 0,
+                feed_id: fid,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), done)
+                .await
+                .is_err(),
+            "writer should still be blocked under write lock"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let mut count = 0usize;
+        while res_rx.try_recv().is_ok() {
+            count += 1;
+        }
+        let _ = locker.execute_batch("ROLLBACK;");
+        assert!(
+            count <= 2,
+            "canceled writer must stop draining remaining queued ops (saw {count})"
+        );
     }
 }

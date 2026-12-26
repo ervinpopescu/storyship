@@ -104,66 +104,221 @@ fn clamp_scroll(selected: usize, current_offset: usize, viewport: usize, total: 
     off
 }
 
-fn visible_detail_lines<'a>(
-    lines: &'a [Line<'static>],
+fn wrap_line_words(line: &Line<'static>, width: usize, out: &mut Vec<Line<'static>>) {
+    if width == 0 {
+        out.push(line.clone());
+        return;
+    }
+    if line.spans.is_empty() {
+        out.push(Line::default());
+        return;
+    }
+    if line.width() <= width {
+        out.push(line.clone());
+        return;
+    }
+
+    // Split styled spans into alternating whitespace and non-whitespace tokens preserving styles.
+    let before = out.len();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_width = 0usize;
+    let mut word_spans: Vec<Span<'static>> = Vec::new();
+    let mut word_width = 0usize;
+
+    let flush_word = |cur_spans: &mut Vec<Span<'static>>,
+                      cur_width: &mut usize,
+                      word_spans: &mut Vec<Span<'static>>,
+                      word_width: &mut usize,
+                      out: &mut Vec<Line<'static>>| {
+        if word_spans.is_empty() {
+            return;
+        }
+        if *cur_width > 0 && *cur_width + *word_width > width {
+            // Trim trailing ASCII spaces on line break for clean word-wrap.
+            while let Some(last) = cur_spans.last_mut() {
+                let t = last.content.trim_end_matches(' ');
+                if t.is_empty() {
+                    cur_spans.pop();
+                } else {
+                    if t.len() != last.content.len() {
+                        last.content = t.to_string().into();
+                    }
+                    break;
+                }
+            }
+            out.push(Line::from(std::mem::take(cur_spans)));
+            *cur_width = 0;
+        }
+        if *word_width <= width {
+            cur_spans.append(word_spans);
+            *cur_width += *word_width;
+            *word_width = 0;
+            return;
+        }
+        // Hard-break single word longer than viewport width.
+        for sp in word_spans.drain(..) {
+            let style = sp.style;
+            let mut chunk = String::new();
+            let mut chunk_w = 0usize;
+            for ch in sp.content.chars() {
+                let mut enc = [0u8; 4];
+                let cw = Span::raw(&*ch.encode_utf8(&mut enc)).width();
+                if *cur_width + chunk_w + cw > width && (*cur_width + chunk_w > 0) {
+                    if !chunk.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
+                    }
+                    out.push(Line::from(std::mem::take(cur_spans)));
+                    *cur_width = 0;
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+            }
+            if !chunk.is_empty() {
+                cur_spans.push(Span::styled(chunk, style));
+                *cur_width += chunk_w;
+            }
+        }
+        *word_width = 0;
+    };
+
+    for span in &line.spans {
+        let style = span.style;
+        let text = span.content.as_ref();
+        let mut ws_buf = String::new();
+        let mut w_buf = String::new();
+        let mut w_buf_w = 0usize;
+
+        for ch in text.chars() {
+            let cw = Span::raw(&*ch.encode_utf8(&mut [0u8; 4])).width();
+            if ch.is_whitespace() {
+                if !w_buf.is_empty() {
+                    word_spans.push(Span::styled(std::mem::take(&mut w_buf), style));
+                    word_width += w_buf_w;
+                    w_buf_w = 0;
+                }
+                if !word_spans.is_empty() {
+                    flush_word(
+                        &mut cur_spans,
+                        &mut cur_width,
+                        &mut word_spans,
+                        &mut word_width,
+                        out,
+                    );
+                }
+                ws_buf.push(ch);
+            } else {
+                if !ws_buf.is_empty() {
+                    let ws_w = Span::raw(ws_buf.as_str()).width();
+                    if cur_width == 0 {
+                        // Drop leading whitespace after a soft wrap.
+                        ws_buf.clear();
+                    } else if cur_width + ws_w > width {
+                        out.push(Line::from(std::mem::take(&mut cur_spans)));
+                        cur_width = 0;
+                        ws_buf.clear();
+                    } else {
+                        cur_spans.push(Span::styled(std::mem::take(&mut ws_buf), style));
+                        cur_width += ws_w;
+                    }
+                }
+                w_buf.push(ch);
+                w_buf_w += cw;
+            }
+        }
+        if !w_buf.is_empty() {
+            word_spans.push(Span::styled(w_buf, style));
+            word_width += w_buf_w;
+        }
+        if !ws_buf.is_empty() {
+            let ws_w = Span::raw(ws_buf.as_str()).width();
+            if !word_spans.is_empty() {
+                flush_word(
+                    &mut cur_spans,
+                    &mut cur_width,
+                    &mut word_spans,
+                    &mut word_width,
+                    out,
+                );
+            }
+            if cur_width > 0 && cur_width + ws_w <= width {
+                cur_spans.push(Span::styled(ws_buf, style));
+                cur_width += ws_w;
+            }
+        }
+    }
+
+    flush_word(
+        &mut cur_spans,
+        &mut cur_width,
+        &mut word_spans,
+        &mut word_width,
+        out,
+    );
+    if !cur_spans.is_empty() {
+        out.push(Line::from(cur_spans));
+    } else if out.len() == before {
+        out.push(Line::default());
+    }
+}
+
+fn visible_detail_lines(
+    lines: &[Line<'static>],
     query: &str,
     scroll_offset: u16,
     inner_width: u16,
     inner_height: u16,
-) -> (Vec<Line<'a>>, u16) {
+) -> (Vec<Line<'static>>, u16) {
     let width = inner_width.max(1) as usize;
     let target_start = scroll_offset as usize;
-    let target_end = target_start.saturating_add(inner_height.max(1) as usize + 4);
+    let target_end = target_start.saturating_add(inner_height.max(1) as usize);
 
     let mut visual_row = 0usize;
-    let mut start_idx = 0usize;
-    let mut local_scroll = 0usize;
-    let mut started = false;
-    let mut out = Vec::with_capacity(inner_height.max(1) as usize + 4);
+    let mut out = Vec::with_capacity(inner_height.max(1) as usize);
+    let mut wrapped_buf: Vec<Line<'static>> = Vec::with_capacity(8);
+    let mut last_row: Option<Line<'static>> = None;
 
-    for (idx, line) in lines.iter().enumerate() {
-        let w = line.width();
-        let rows = if w == 0 { 1 } else { w.div_ceil(width) };
-        let next_row = visual_row + rows;
-
-        if !started && next_row > target_start {
-            started = true;
-            start_idx = idx;
-            local_scroll = target_start.saturating_sub(visual_row);
+    for line in lines {
+        wrapped_buf.clear();
+        wrap_line_words(line, width, &mut wrapped_buf);
+        for row in wrapped_buf.drain(..) {
+            if visual_row >= target_start && visual_row < target_end {
+                let final_row = if query.is_empty() {
+                    row
+                } else {
+                    let mut spans = Vec::new();
+                    for span in &row.spans {
+                        spans.extend(highlight_query(span.content.as_ref(), query, span.style));
+                    }
+                    Line::from(spans)
+                };
+                out.push(final_row);
+            } else if out.is_empty() {
+                last_row = Some(row);
+            }
+            visual_row += 1;
+            if visual_row >= target_end {
+                return (out, 0);
+            }
         }
-        if started {
-            if query.is_empty() {
-                out.push(line.clone());
+    }
+
+    if out.is_empty() {
+        if let Some(last) = last_row {
+            let final_row = if query.is_empty() {
+                last
             } else {
                 let mut spans = Vec::new();
-                for span in &line.spans {
+                for span in &last.spans {
                     spans.extend(highlight_query(span.content.as_ref(), query, span.style));
                 }
-                out.push(Line::from(spans));
-            }
-            if next_row >= target_end {
-                break;
-            }
+                Line::from(spans)
+            };
+            out.push(final_row);
         }
-        visual_row = next_row;
     }
 
-    if !started && !lines.is_empty() {
-        let _ = start_idx;
-        let last = lines.last().unwrap();
-        if query.is_empty() {
-            out.push(last.clone());
-        } else {
-            let mut spans = Vec::new();
-            for span in &last.spans {
-                spans.extend(highlight_query(span.content.as_ref(), query, span.style));
-            }
-            out.push(Line::from(spans));
-        }
-        local_scroll = 0;
-    }
-
-    (out, local_scroll.min(u16::MAX as usize) as u16)
+    (out, 0)
 }
 
 /// Renders the 3-pane UI, slicing Feeds, Items, and Detail lines to visible viewport rows.
@@ -445,7 +600,6 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
 
             let description = Paragraph::new(rendered_lines)
                 .block(description_block)
-                .wrap(Wrap { trim: false })
                 .style(Style::default().fg(Color::White))
                 .alignment(Alignment::Left)
                 .scroll((local_scroll, 0));
@@ -631,5 +785,28 @@ mod tests {
             slice.len()
         );
         assert_eq!(slice[0].to_string(), "Line 0100 content");
+    }
+
+    #[test]
+    fn finding_12_detail_scroll_matches_word_wrapped_rows() {
+        // Total width = 128 -> div_ceil(44) == 3, but word-wrapping produces 4 rows:
+        // Row 0: "aaaaaaaaaaaaaaaaaaaaaaa" (23)
+        // Row 1: "bbbbbbbbbbbbbbbbbbbbbbbb" (24)
+        // Row 2: "ccccccccccccccccccccccccccccccccccccccc" (39)
+        // Row 3: "ddddddddddddddddddddddddddddddddddddddd" (39)
+        let lines = vec![
+            Line::from("aaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccccccccccccccccccc ddddddddddddddddddddddddddddddddddddddd"),
+            Line::from("AFTER"),
+        ];
+        let (slice, local_scroll) = visible_detail_lines(&lines, "", 3, 44, 10);
+        assert_eq!(local_scroll, 0);
+        assert_eq!(
+            slice[0].to_string(),
+            "ddddddddddddddddddddddddddddddddddddddd"
+        );
+        // Whitespace-only line wider than viewport must still occupy one row.
+        let mut ws_out = Vec::new();
+        wrap_line_words(&Line::from(" ".repeat(80)), 44, &mut ws_out);
+        assert_eq!(ws_out.len(), 1);
     }
 }
