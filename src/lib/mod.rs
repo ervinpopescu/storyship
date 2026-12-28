@@ -39,6 +39,7 @@ pub mod update;
 
 /// handles application configuration
 pub mod config;
+
 /// sanitizes untrusted feed text and URLs before rendering or opening
 pub mod sanitize;
 
@@ -47,3 +48,6 @@ pub mod parser;
 
 /// SQLite-backed offline storage with WAL mode, windowed queries, and read state
 pub mod store;
+
+/// parallel background feed fetcher with timeouts and conditional HTTP requests
+pub mod fetcher;
