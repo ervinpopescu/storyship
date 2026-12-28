@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --check
+      # Omit -D warnings until the 2 pre-existing warnings in src/lib/channel.rs are addressed.
+      - name: Lint with clippy
+        run: cargo clippy --locked --all-targets
+      - name: Run tests
+        run: |
+          REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          REAL_RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          TMP_ENV="$(mktemp -d "${RUNNER_TEMP}/storyship-env-XXXXXX")"
+          trap 'rm -rf "$TMP_ENV"' EXIT
+          mkdir -p "$TMP_ENV/home" "$TMP_ENV/data" "$TMP_ENV/config"
+          CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
+            HOME="$TMP_ENV/home" XDG_DATA_HOME="$TMP_ENV/data" XDG_CONFIG_HOME="$TMP_ENV/config" \
+            cargo test --locked
+
+  macos:
+    name: macOS (build, test)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and run tests
+        run: |
+          REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          REAL_RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          TMP_ENV="$(mktemp -d "${RUNNER_TEMP}/storyship-env-XXXXXX")"
+          trap 'rm -rf "$TMP_ENV"' EXIT
+          mkdir -p "$TMP_ENV/home" "$TMP_ENV/data" "$TMP_ENV/config"
+          CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
+            HOME="$TMP_ENV/home" XDG_DATA_HOME="$TMP_ENV/data" XDG_CONFIG_HOME="$TMP_ENV/config" \
+            cargo test --locked
