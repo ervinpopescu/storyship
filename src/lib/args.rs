@@ -19,4 +19,16 @@ pub struct Args {
     /// Number of pages to fetch (specifically for Upwork feeds)
     #[arg(short, long)]
     pub upwork_pages: Option<usize>,
+
+    /// Path to SQLite cache database (defaults to $STORYSHIP_DB or XDG data dir)
+    #[arg(long)]
+    pub db: Option<String>,
+
+    /// Fetch all feeds in parallel into the local cache and exit without starting the TUI
+    #[arg(long)]
+    pub reload: bool,
+
+    /// Start the TUI from the local cache without triggering a background refresh
+    #[arg(long)]
+    pub offline: bool,
 }
