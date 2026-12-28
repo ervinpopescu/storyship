@@ -44,3 +44,6 @@ pub mod sanitize;
 
 /// fast streaming RSS 2.0, RSS 1.0 (RDF), and Atom parser
 pub mod parser;
+
+/// SQLite-backed offline storage with WAL mode, windowed queries, and read state
+pub mod store;
