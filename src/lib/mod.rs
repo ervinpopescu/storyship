@@ -39,3 +39,8 @@ pub mod update;
 
 /// handles application configuration
 pub mod config;
+/// sanitizes untrusted feed text and URLs before rendering or opening
+pub mod sanitize;
+
+/// fast streaming RSS 2.0, RSS 1.0 (RDF), and Atom parser
+pub mod parser;
