@@ -369,44 +369,18 @@ pub async fn start_terminal(app: &mut App<'_>) -> Result<()> {
                     FetchEvent::BatchApplied(summary) => {
                         let had_new = summary.new_stories > last_seen_new;
                         last_seen_new = summary.new_stories;
-                        let commit_err = if summary.commit_errors > 0 {
-                            Some(format!(
-                                "DB write failed ({} feeds): {}",
-                                summary.commit_errors,
-                                summary.commit_error_message.as_deref().unwrap_or("locked")
-                            ))
-                        } else {
-                            None
-                        };
                         app.refresh_summary = Some(summary);
                         if had_new || app.total_stories == 0 {
                             app.reload_from_store(false);
-                        }
-                        if commit_err.is_some() {
-                            app.last_error = commit_err;
                         }
                         dirty = true;
                     }
                     FetchEvent::Finished(summary) => {
                         app.is_refreshing = false;
                         active_refresh = None;
-                        let commit_err = if summary.commit_errors > 0 {
-                            Some(format!(
-                                "DB write failed ({} feeds): {}",
-                                summary.commit_errors,
-                                summary.commit_error_message.as_deref().unwrap_or("locked")
-                            ))
-                        } else if summary.errors > 0 {
-                            summary.commit_error_message.clone()
-                        } else {
-                            None
-                        };
                         app.refresh_summary = Some(summary);
                         last_seen_new = 0;
                         app.reload_from_store(false);
-                        if commit_err.is_some() {
-                            app.last_error = commit_err;
-                        }
                         dirty = true;
                     }
                 }

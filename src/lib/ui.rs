@@ -386,6 +386,13 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
     }
     frame.render_stateful_widget(list, items_chunk, &mut list_state);
 
+    let refresh_error = app
+        .refresh_summary
+        .as_ref()
+        .filter(|summary| !app.is_refreshing || summary.commit_errors > 0)
+        .and_then(|summary| summary.failure_message());
+    let last_error = app.last_error.as_deref().or(refresh_error.as_deref());
+
     // Detail View
     if total_items == 0 {
         let block = Block::default()
@@ -393,7 +400,7 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
             .border_type(BorderType::Rounded)
             .padding(Padding::uniform(1))
             .border_style(Style::default().fg(border_color));
-        let empty_msg = if let Some(err) = &app.last_error {
+        let empty_msg = if let Some(err) = last_error {
             format!("Error: {err}")
         } else if app.is_refreshing {
             "Fetching feeds in background...".to_string()
@@ -402,7 +409,7 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         };
         let text = Paragraph::new(empty_msg)
             .block(block)
-            .style(Style::default().fg(if app.last_error.is_some() {
+            .style(Style::default().fg(if last_error.is_some() {
                 Color::Red
             } else if app.is_refreshing {
                 highlight_color
@@ -507,7 +514,7 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         String::new()
     };
 
-    let help_text = if let Some(err) = &app.last_error {
+    let help_text = if let Some(err) = last_error {
         format!(" [ERR: {err}]  [r] Refresh  [q] Quit ")
     } else if app.input_mode {
         " [Enter] Search  [Esc] Back ".to_string()
@@ -517,7 +524,7 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
             refresh_info, scroll_speed_info, mouse_info
         )
     };
-    let status_bar = Paragraph::new(help_text).style(if app.last_error.is_some() {
+    let status_bar = Paragraph::new(help_text).style(if last_error.is_some() {
         Style::default()
             .bg(Color::Red)
             .fg(Color::White)
@@ -582,6 +589,33 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_refresh_failure_is_visible_with_cached_stories() {
+        let mut app = App::new(
+            vec!["Cached story".into()],
+            vec!["Body".into()],
+            vec![String::new()],
+            vec![None],
+            vec![0],
+            vec!["Feed".into()],
+            crate::config::AppConfig::default(),
+        );
+        app.refresh_summary = Some(crate::fetcher::FetchSummary {
+            total: 1,
+            completed: 1,
+            errors: 1,
+            ..Default::default()
+        });
+
+        let backend = ratatui::backend::TestBackend::new(120, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let status: String = (0..120).map(|x| buffer.get(x, 23).symbol()).collect();
+        assert!(status.contains("Refresh failed (1 fetch error(s), 0 commit error(s))"));
+    }
 
     #[test]
     fn test_highlight_query_unicode_safe() {
