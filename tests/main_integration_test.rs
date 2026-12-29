@@ -17,15 +17,38 @@ fn test_cli_help() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_main_without_args_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cmd = cargo_bin_cmd!("storyship");
-    // Point to an empty/non-existent config to ensure no URLs are picked up
-    cmd.arg("--config")
-        .arg("/tmp/non-existent-config-storyship.toml");
-    cmd.assert()
+#[test]
+fn test_main_without_args_fails() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    cargo_bin_cmd!("storyship")
+        .current_dir(dir.path())
+        .assert()
         .failure()
         .stderr(predicate::str::contains("No feed sources provided."));
+    Ok(())
+}
+
+#[test]
+fn test_explicit_config_rejects_missing_and_malformed_files(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let malformed = dir.path().join("malformed.toml");
+    fs::write(&malformed, "urls = [\n")?;
+
+    for config in [dir.path().join("missing.toml"), malformed] {
+        cargo_bin_cmd!("storyship")
+            .arg("--config")
+            .arg(&config)
+            .args(["--get-from-url", "https://example.com/feed", "--offline"])
+            .arg("--db")
+            .arg(dir.path().join("feed.db"))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Failed to load config {}",
+                config.display()
+            )));
+    }
     Ok(())
 }
 
