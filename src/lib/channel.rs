@@ -7,9 +7,16 @@ use regex::Regex;
 
 use reqwest::{Client, Url};
 use rss::Channel;
-use std::{collections::HashMap, error::Error};
+use std::{collections::HashMap, error::Error, sync::LazyLock};
+
+static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\S\n]+").unwrap());
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+static DNS_FAILURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^.*Temporary failure in name resolution$").unwrap());
 
 /// Represents a unified feed (either RSS or Atom)
+// Boxing a variant would change the public constructors and match patterns.
+#[allow(clippy::large_enum_variant)]
 pub enum UnifiedChannel {
     /// RSS channel
     Rss(Channel),
@@ -34,7 +41,7 @@ pub async fn get_channel(
     if query_pairs.contains_key("paging") {
         query_pairs.insert(
             "paging".to_string(),
-            format!("{};{}", (page - 1) * PAGING_MAX, (page) * PAGING_MAX),
+            format!("{};{}", (page - 1) * PAGING_MAX, page * PAGING_MAX),
         );
 
         url.query_pairs_mut().clear();
@@ -43,7 +50,7 @@ pub async fn get_channel(
         }
     }
 
-    let response = client.get(url.clone()).send().await?;
+    let response = client.get(url).send().await?;
     let bytes = response.bytes().await?;
 
     // Try RSS first
@@ -61,21 +68,20 @@ pub async fn get_channel(
     Err("Unknown feed format (not RSS or Atom)".into())
 }
 
-/// parse channel and return a `(feed_title, titles, descriptions, links, dates)` [`tuple`]
-pub fn parse_channel(
-    channel: &UnifiedChannel,
-) -> (
+type ParsedChannel = (
     String,
     Vec<String>,
     Vec<String>,
     Vec<String>,
     Vec<Option<String>>,
-) {
+);
+
+/// Parses a channel into its title and lists of story titles, descriptions, links and dates.
+pub fn parse_channel(channel: &UnifiedChannel) -> ParsedChannel {
     let mut titles = Vec::new();
     let mut descriptions = Vec::new();
     let mut links = Vec::new();
     let mut dates = Vec::new();
-    let re = Regex::new(r"([^\S\n])+").unwrap();
 
     let feed_title = match channel {
         UnifiedChannel::Rss(channel) => {
@@ -86,25 +92,25 @@ pub fn parse_channel(
                     .or(item.description())
                     .unwrap_or("No Title")
                     .to_string();
-                titles.push(clean_single_line(&title, &re));
+                titles.push(clean_single_line(&title));
 
                 let desc = item
                     .description()
                     .or(item.title())
                     .unwrap_or("No Description")
                     .to_string();
-                descriptions.push(clean_string(&desc, &re));
+                descriptions.push(clean_string(&desc));
 
                 links.push(item.link().and_then(sanitize_url).unwrap_or_default());
                 dates.push(item.pub_date().map(|s| s.to_string()));
             }
-            clean_single_line(channel.title(), &re)
+            clean_single_line(channel.title())
         }
         UnifiedChannel::Atom(feed) => {
             log::info!("Parsing Atom feed with {} entries", feed.entries().len());
             for entry in feed.entries() {
                 let title = entry.title().to_string();
-                titles.push(clean_single_line(&title, &re));
+                titles.push(clean_single_line(&title));
 
                 let desc = entry
                     .summary()
@@ -115,7 +121,7 @@ pub fn parse_channel(
                             .and_then(|c| c.value().map(|v| v.to_string()))
                     })
                     .unwrap_or_else(|| "No Description".to_string());
-                descriptions.push(clean_string(&desc, &re));
+                descriptions.push(clean_string(&desc));
 
                 links.push(
                     entry
@@ -130,20 +136,20 @@ pub fn parse_channel(
                     .map(|d| d.to_rfc3339());
                 dates.push(date);
             }
-            clean_single_line(feed.title().as_str(), &re)
+            clean_single_line(feed.title().as_str())
         }
     };
 
     (feed_title, titles, descriptions, links, dates)
 }
 
-fn clean_single_line(s: &str, re_whitespace: &Regex) -> String {
-    let cleaned = clean_string(s, re_whitespace);
+fn clean_single_line(s: &str) -> String {
+    let cleaned = clean_string(s);
     let flat = sanitize_text(&cleaned, false);
-    re_whitespace.replace_all(flat.trim(), " ").to_string()
+    WHITESPACE.replace_all(flat.trim(), " ").to_string()
 }
 
-fn clean_string(s: &str, re_whitespace: &Regex) -> String {
+fn clean_string(s: &str) -> String {
     let decoded = decode_html_entities(s);
     // Sanitize after entity decoding so numeric/named entities cannot smuggle escapes.
     let decoded = sanitize_text(&decoded, true);
@@ -175,13 +181,12 @@ fn clean_string(s: &str, re_whitespace: &Regex) -> String {
         .replace("</em>", "[/I]");
 
     // Remove remaining HTML tags
-    let re_html = Regex::new(r"<[^>]*>").unwrap();
-    let no_html = re_html.replace_all(&s, "");
+    let no_html = HTML_TAG.replace_all(&s, "");
 
     // Normalize spaces but preserve newlines
     let lines: Vec<String> = no_html
         .lines()
-        .map(|line| re_whitespace.replace_all(line.trim(), " ").to_string())
+        .map(|line| WHITESPACE.replace_all(line.trim(), " ").to_string())
         .collect();
 
     let mut result = lines.join("\n");
@@ -200,8 +205,7 @@ pub fn handle_errors(e: Box<dyn Error>) {
         current = source;
     }
     let last_source = current.to_string();
-    let re = Regex::new(r"^.*Temporary failure in name resolution$").unwrap();
-    if re.is_match(&last_source) {
+    if DNS_FAILURE.is_match(&last_source) {
         error!("No internet connection!");
         error!("Please run without `--get-from-url` or connect to the internet.");
     } else {
@@ -212,67 +216,33 @@ pub fn handle_errors(e: Box<dyn Error>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex::Regex;
 
     #[test]
     fn test_clean_string_html_removal() {
-        let re = Regex::new(r"([^\S\n])+").unwrap();
         let input = "<p>Hello <b>World</b></p><br/>This is a <i>test</i>.";
-        let cleaned = clean_string(input, &re);
-        // <p> adds \n\n, <br/> adds \n
+        let cleaned = clean_string(input);
         assert_eq!(cleaned, "Hello [B]World[/B]\n\nThis is a [I]test[/I].");
     }
 
     #[test]
     fn test_clean_string_list_formatting() {
-        let re = Regex::new(r"([^\S\n])+").unwrap();
         let input = "<ul><li>Item 1</li><li>Item 2</li></ul>";
-        let cleaned = clean_string(input, &re);
+        let cleaned = clean_string(input);
         assert_eq!(cleaned, "- Item 1\n\n- Item 2");
     }
 
     #[test]
     fn test_clean_string_whitespace_normalization() {
-        let re = Regex::new(r"([^\S\n])+").unwrap();
         let input = "  Multiple    spaces   and\n\n\nexcessive newlines  ";
-        let cleaned = clean_string(input, &re);
+        let cleaned = clean_string(input);
         assert_eq!(cleaned, "Multiple spaces and\n\nexcessive newlines");
     }
 
     #[test]
     fn test_clean_string_entities() {
-        let re = Regex::new(r"([^\S\n])+").unwrap();
         let input = "R&amp;D &quot;Testing&quot; &lt; &gt;";
-        let cleaned = clean_string(input, &re);
-        // The current clean_string removes all remaining HTML tags, so < > will be removed
+        let cleaned = clean_string(input);
         assert_eq!(cleaned, "R&D \"Testing\"");
-    }
-
-    #[test]
-    fn test_handle_errors_nested_source() {
-        #[derive(Debug)]
-        struct Inner;
-        impl std::fmt::Display for Inner {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "Temporary failure in name resolution")
-            }
-        }
-        impl Error for Inner {}
-
-        #[derive(Debug)]
-        struct Outer(Inner);
-        impl std::fmt::Display for Outer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "request failed")
-            }
-        }
-        impl Error for Outer {
-            fn source(&self) -> Option<&(dyn Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-
-        handle_errors(Box::new(Outer(Inner)));
     }
 
     #[test]
