@@ -71,6 +71,24 @@ pub struct FetchSummary {
     pub commit_error_message: Option<String>,
 }
 
+impl FetchSummary {
+    /// Describes any fetch or database failures in this refresh.
+    pub fn failure_message(&self) -> Option<String> {
+        if self.errors == 0 && self.commit_errors == 0 {
+            return None;
+        }
+        let mut message = format!(
+            "Refresh failed ({} fetch error(s), {} commit error(s))",
+            self.errors, self.commit_errors
+        );
+        if let Some(detail) = &self.commit_error_message {
+            message.push_str(": ");
+            message.push_str(detail);
+        }
+        Some(message)
+    }
+}
+
 /// Progress notifications sent from the background fetcher to the TUI.
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
@@ -360,6 +378,15 @@ pub async fn refresh_all(
     config: FetchConfig,
 ) -> FetchSummary {
     run_refresh(db_path, targets, config, None, RefreshCancel::new()).await
+}
+
+/// Registers the feed URLs and runs a full refresh to completion.
+pub async fn refresh_urls(
+    db_path: PathBuf,
+    urls: Vec<String>,
+    config: FetchConfig,
+) -> FetchSummary {
+    run_refresh_urls(db_path, urls, config, None, RefreshCancel::new()).await
 }
 
 async fn run_refresh_urls(

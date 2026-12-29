@@ -11,7 +11,7 @@ use storyship::{
     args::Args,
     config::AppConfig,
     consts::DEFAULT_PAGES,
-    fetcher::{refresh_all, FetchConfig, FetchTarget},
+    fetcher::{refresh_urls, FetchConfig},
     parser::parse_feed,
     store::{FeedUpdate, Store},
     tui::start_terminal,
@@ -139,13 +139,11 @@ async fn async_main() -> Result<()> {
             if args.offline {
                 info!("Offline mode enabled, skipping remote refresh.");
             } else {
-                let feeds = store.ensure_feeds(&urls)?;
-                let targets: Vec<FetchTarget> = feeds.iter().map(FetchTarget::from).collect();
                 let fetch_cfg = FetchConfig {
                     upwork_pages,
                     ..Default::default()
                 };
-                let summary = refresh_all(db_path.clone(), targets, fetch_cfg).await;
+                let summary = refresh_urls(db_path, urls.clone(), fetch_cfg).await;
                 info!(
                     "Refresh complete: {}/{} feeds (+{} new, {} unchanged, {} errors, {} commit errors)",
                     summary.completed,
@@ -155,16 +153,8 @@ async fn async_main() -> Result<()> {
                     summary.errors,
                     summary.commit_errors
                 );
-                if summary.commit_errors > 0 || summary.errors > 0 {
-                    return Err(anyhow::anyhow!(
-                        "Refresh failed ({} fetch error(s), {} commit error(s)){}",
-                        summary.errors,
-                        summary.commit_errors,
-                        summary
-                            .commit_error_message
-                            .map(|m| format!(": {m}"))
-                            .unwrap_or_default()
-                    ));
+                if let Some(message) = summary.failure_message() {
+                    anyhow::bail!(message);
                 }
             }
         }
