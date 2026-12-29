@@ -52,12 +52,11 @@ fn test_explicit_config_rejects_missing_and_malformed_files(
     Ok(())
 }
 
-#[tokio::test]
-async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempdir()?;
     let file_path = temp_dir.path().join("test_feed.xml");
 
-    // A minimal valid RSS 2.0 feed
     let rss_content = r#"<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0">
         <channel>
@@ -80,7 +79,6 @@ async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::e
         .arg("--db")
         .arg(temp_dir.path().join("test.db"));
 
-    // Check for a log message indicating feed parsing succeeded
     cmd.assert()
         .success()
         .stderr(predicate::str::contains("Parsing local feed with 1 items"))
@@ -90,9 +88,8 @@ async fn test_main_with_file_arg_starts_and_quits() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[tokio::test]
-async fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>>
-{
+#[test]
+fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
     let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let temp_dir = tempdir()?;
     let url = server.url("/feed/1?items=5");
@@ -108,8 +105,8 @@ async fn test_main_with_remote_url_arg_starts_and_quits() -> Result<(), Box<dyn 
     Ok(())
 }
 
-#[tokio::test]
-async fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::error::Error>> {
     let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let url = server.url("/feed/2?items=5");
     let temp_dir = tempdir()?;
@@ -144,9 +141,8 @@ async fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std
     Ok(())
 }
 
-#[tokio::test]
-async fn test_offline_without_tty_makes_no_http_requests() -> Result<(), Box<dyn std::error::Error>>
-{
+#[test]
+fn test_offline_without_tty_makes_no_http_requests() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::Ordering::SeqCst;
     let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let temp_dir = tempdir()?;
@@ -166,8 +162,8 @@ async fn test_offline_without_tty_makes_no_http_requests() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[tokio::test]
-async fn test_upwork_pages_fetches_multiple_pages() -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn test_upwork_pages_fetches_multiple_pages() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::Ordering::SeqCst;
     let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let temp_dir = tempdir()?;
@@ -187,9 +183,9 @@ async fn test_upwork_pages_fetches_multiple_pages() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[tokio::test]
-async fn test_bare_get_from_url_uses_feed_link_not_story_link(
-) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn test_bare_get_from_url_uses_feed_link_not_story_link() -> Result<(), Box<dyn std::error::Error>>
+{
     use std::sync::atomic::Ordering::SeqCst;
     let feed_server = feed_server::FeedServer::start(0, Duration::ZERO);
     let story_server = feed_server::FeedServer::start(0, Duration::ZERO);
@@ -226,9 +222,8 @@ async fn test_bare_get_from_url_uses_feed_link_not_story_link(
     Ok(())
 }
 
-#[tokio::test]
-async fn test_reload_exits_nonzero_on_sqlite_write_lock() -> Result<(), Box<dyn std::error::Error>>
-{
+#[test]
+fn test_reload_exits_nonzero_on_sqlite_write_lock() -> Result<(), Box<dyn std::error::Error>> {
     let server = feed_server::FeedServer::start(0, Duration::ZERO);
     let temp_dir = tempdir()?;
     let db = temp_dir.path().join("locked.db");
