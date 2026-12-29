@@ -157,6 +157,46 @@ fn bounded_detail_lines(
         .collect()
 }
 
+pub(crate) struct LayoutRects {
+    pub title: Rect,
+    pub status: Rect,
+    pub feeds: Rect,
+    pub items_column: Rect,
+    pub search: Rect,
+    pub items: Rect,
+    pub detail: Rect,
+}
+
+pub(crate) fn layout_rects(app: &App, area: Rect) -> LayoutRects {
+    let [title, content, status] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let detail_width =
+        100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage);
+    let [feeds, items_column, detail] = Layout::horizontal([
+        Constraint::Percentage(app.feeds_width_percentage),
+        Constraint::Percentage(app.items_width_percentage),
+        Constraint::Percentage(detail_width),
+    ])
+    .areas(content);
+    let [search, items] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(items_column);
+
+    LayoutRects {
+        title,
+        status,
+        feeds,
+        items_column,
+        search,
+        items,
+        detail,
+    }
+}
+
 /// Renders the 3-pane UI, slicing Feeds, Items, and Detail lines to visible viewport rows.
 pub fn render(app: &mut App, frame: &mut Frame<'_>) {
     let mut highlight_color = parse_color(&app.config.theme.highlight_color);
@@ -171,16 +211,15 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         selected_color = Color::Cyan;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Title
-            Constraint::Min(0),    // Content (3 panes)
-            Constraint::Length(1), // Status Bar
-        ])
-        .split(frame.size());
-
-    let (title_chunk, content_chunk, status_chunk) = (chunks[0], chunks[1], chunks[2]);
+    let LayoutRects {
+        title: title_chunk,
+        status: status_chunk,
+        feeds: feeds_chunk,
+        search: search_chunk,
+        items: items_chunk,
+        detail: detail_chunk,
+        ..
+    } = layout_rects(app, frame.size());
 
     // Title Bar
     let title_block = Block::default()
@@ -193,21 +232,6 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         .style(Style::default().add_modifier(Modifier::BOLD))
         .alignment(Alignment::Center);
     frame.render_widget(title_para, title_chunk);
-
-    // 3-Pane Content Split: Feeds (Left), Items + Search (Middle), Detail (Right)
-    let content_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(app.feeds_width_percentage),
-            Constraint::Percentage(app.items_width_percentage),
-            Constraint::Percentage(
-                100u16.saturating_sub(app.feeds_width_percentage + app.items_width_percentage),
-            ),
-        ])
-        .split(content_chunk);
-
-    let (feeds_chunk, items_container_chunk, detail_chunk) =
-        (content_chunks[0], content_chunks[1], content_chunks[2]);
 
     // Feeds List (windowed to visible viewport rows)
     let total_feed_rows = app.feed_count() + 1;
@@ -276,17 +300,6 @@ pub fn render(app: &mut App, frame: &mut Frame<'_>) {
         feed_state.select(Some(app.selected_feed - feed_start));
     }
     frame.render_stateful_widget(feeds_list, feeds_chunk, &mut feed_state);
-
-    // Middle Column: Search Bar (Top) + Items List (Bottom)
-    let middle_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Search
-            Constraint::Min(0),    // Items
-        ])
-        .split(items_container_chunk);
-
-    let (search_chunk, items_chunk) = (middle_chunks[0], middle_chunks[1]);
 
     // Search Bar
     let input_label = if app.input_mode {

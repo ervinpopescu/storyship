@@ -1,7 +1,9 @@
 use crate::app::{ActivePane, App, DraggingBorder};
 use arboard::Clipboard;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::prelude::{Constraint, Direction, Layout, Rect};
+use ratatui::prelude::Rect;
+
+use crate::ui::layout_rects;
 
 /// Update program on key input events
 pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
@@ -188,33 +190,14 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
     match mouse_event.kind {
         MouseEventKind::ScrollDown => {
             app.auto_scroll = false;
-            let size = Rect::new(0, 0, width, height);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                ])
-                .split(size);
-            let content_chunks =
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Percentage(app.feeds_width_percentage),
-                        Constraint::Percentage(app.items_width_percentage),
-                        Constraint::Percentage(100u16.saturating_sub(
-                            app.feeds_width_percentage + app.items_width_percentage,
-                        )),
-                    ])
-                    .split(chunks[1]);
+            let rects = layout_rects(app, Rect::new(0, 0, width, height));
 
-            if mouse_event.column < content_chunks[0].right() {
+            if mouse_event.column < rects.feeds.right() {
                 let total_feeds = app.feed_count() + 1;
                 app.selected_feed = (app.selected_feed + 1) % total_feeds;
                 app.feed_list_state.select(Some(app.selected_feed));
                 app.update_filter();
-            } else if mouse_event.column < content_chunks[1].right() {
+            } else if mouse_event.column < rects.items_column.right() {
                 app.increment_index();
             } else {
                 app.scroll_offset = app.scroll_offset.saturating_add(3);
@@ -222,28 +205,9 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
         }
         MouseEventKind::ScrollUp => {
             app.auto_scroll = false;
-            let size = Rect::new(0, 0, width, height);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                ])
-                .split(size);
-            let content_chunks =
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Percentage(app.feeds_width_percentage),
-                        Constraint::Percentage(app.items_width_percentage),
-                        Constraint::Percentage(100u16.saturating_sub(
-                            app.feeds_width_percentage + app.items_width_percentage,
-                        )),
-                    ])
-                    .split(chunks[1]);
+            let rects = layout_rects(app, Rect::new(0, 0, width, height));
 
-            if mouse_event.column < content_chunks[0].right() {
+            if mouse_event.column < rects.feeds.right() {
                 let total_feeds = app.feed_count() + 1;
                 if app.selected_feed == 0 {
                     app.selected_feed = total_feeds - 1;
@@ -252,7 +216,7 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 }
                 app.feed_list_state.select(Some(app.selected_feed));
                 app.update_filter();
-            } else if mouse_event.column < content_chunks[1].right() {
+            } else if mouse_event.column < rects.items_column.right() {
                 app.decrement_index();
             } else {
                 app.scroll_offset = app.scroll_offset.saturating_sub(3);
@@ -260,30 +224,10 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             app.auto_scroll = false;
-            let size = Rect::new(0, 0, width, height);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                ])
-                .split(size);
+            let rects = layout_rects(app, Rect::new(0, 0, width, height));
 
-            let content_chunks =
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Percentage(app.feeds_width_percentage),
-                        Constraint::Percentage(app.items_width_percentage),
-                        Constraint::Percentage(100u16.saturating_sub(
-                            app.feeds_width_percentage + app.items_width_percentage,
-                        )),
-                    ])
-                    .split(chunks[1]);
-
-            let feeds_chunk = content_chunks[0];
-            let middle_container_chunk = content_chunks[1];
+            let feeds_chunk = rects.feeds;
+            let middle_container_chunk = rects.items_column;
 
             let border1_x = feeds_chunk.right();
             let border2_x = middle_container_chunk.right();
@@ -301,13 +245,8 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
                 return;
             }
 
-            let middle_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(0)])
-                .split(middle_container_chunk);
-
-            let search_chunk = middle_chunks[0];
-            let items_chunk = middle_chunks[1];
+            let search_chunk = rects.search;
+            let items_chunk = rects.items;
 
             if mouse_event.column >= feeds_chunk.left()
                 && mouse_event.column < feeds_chunk.right()
