@@ -1,9 +1,9 @@
 #[macro_use]
 extern crate log;
 
-use std::{fs::File, io::BufReader, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use is_terminal_polyfill::IsTerminal;
 use storyship::{
@@ -35,7 +35,12 @@ async fn async_main() -> Result<()> {
         .try_init();
 
     let args = Args::parse();
-    let config = AppConfig::new(args.config.as_deref()).unwrap_or_default();
+    let config = match args.config.as_deref() {
+        Some(path) => {
+            AppConfig::new(Some(path)).with_context(|| format!("Failed to load config {path}"))?
+        }
+        None => AppConfig::new(None).unwrap_or_default(),
+    };
     let upwork_pages = args
         .upwork_pages
         .unwrap_or(config.upwork_pages)
@@ -51,13 +56,7 @@ async fn async_main() -> Result<()> {
                     "File path is required if --get-from-url is used without a value. To use config URLs, remove --get-from-url flag."
                 )
             })?;
-            let read_file = File::open(file_path)?;
-            let mut reader = BufReader::new(read_file);
-            let mut buffer = Vec::new();
-            use std::io::Read;
-            reader.read_to_end(&mut buffer)?;
-
-            let parsed = parse_feed(&buffer)?;
+            let parsed = parse_feed(&std::fs::read(file_path)?)?;
             if !parsed.link.is_empty() {
                 urls.push(parsed.link);
             } else {
