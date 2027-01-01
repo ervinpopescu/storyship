@@ -1,8 +1,8 @@
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event as CrosstermEvent, KeyEvent, MouseEvent};
-use is_terminal_polyfill::IsTerminal;
 use tokio::sync::mpsc;
 
 /// Terminal events.

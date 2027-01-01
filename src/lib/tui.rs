@@ -1,5 +1,6 @@
 use std::{
-    io, panic,
+    io::{self, IsTerminal},
+    panic,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -12,7 +13,6 @@ use crossterm::{
     event::{DisableMouseCapture, EnableMouseCapture, KeyCode},
     terminal::{self, size, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use is_terminal_polyfill::IsTerminal;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
