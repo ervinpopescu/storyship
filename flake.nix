@@ -120,7 +120,6 @@
             '';
           };
 
-          # Omit -D warnings until the 2 pre-existing warnings in src/lib/channel.rs are addressed.
           clippy = mkCargoCheck "storyship-clippy" {
             nativeBuildInputs = [ pkgs.clippy ];
             buildScript = ''

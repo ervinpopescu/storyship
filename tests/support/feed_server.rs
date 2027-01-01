@@ -30,7 +30,6 @@ pub struct Stats {
 
 pub struct FeedServer {
     pub port: u16,
-    #[allow(dead_code)]
     pub stats: Arc<Stats>,
 }
 
@@ -59,12 +58,10 @@ impl FeedServer {
         Self { port, stats }
     }
 
-    #[allow(dead_code)]
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    #[allow(dead_code)]
     pub fn start_custom(
         handler: impl Fn(&str, Option<&str>, usize) -> (&'static str, String, String)
             + Send

@@ -25,10 +25,6 @@ CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
   cargo test --locked
 ```
 
-CI runs `cargo clippy --locked --all-targets` without `-D warnings` because
-`src/lib/channel.rs` has two pre-existing warnings (`large_enum_variant` and
-`type_complexity`).
-
 ## Module map
 
 - `src/bin/main.rs`: CLI entry point; builds Tokio runtime, opens `Store`, handles `--file`/`--reload`/`--offline`, starts TUI.
