@@ -27,7 +27,6 @@ serde = { version = "1.0.228", features = ["derive"] }
 confy = "2.0.0"
 config = "0.15.19"
 arboard = "3.6.1"
-is_terminal_polyfill = "1.70.2"
 quick-xml = { version = "0.37", features = ["encoding"] }
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 

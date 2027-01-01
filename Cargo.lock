@@ -2298,7 +2298,6 @@ dependencies = [
  "env_logger",
  "html-escape",
  "hyper",
- "is_terminal_polyfill",
  "log",
  "predicates",
  "quick-xml",

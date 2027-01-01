@@ -1,11 +1,10 @@
 #[macro_use]
 extern crate log;
 
-use std::{path::PathBuf, time::Duration};
+use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use is_terminal_polyfill::IsTerminal;
 use storyship::{
     app::App,
     args::Args,
