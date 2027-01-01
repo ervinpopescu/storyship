@@ -142,6 +142,55 @@ fn test_main_with_config_urls_starts_and_quits() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn test_explicit_config_wins_over_working_directory_files() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempdir()?;
+    let explicit = dir.path().join("explicit.toml");
+    let cwd_config = dir.path().join("config");
+    fs::create_dir(&cwd_config)?;
+
+    // `upwork_pages` sets the number of requests, so the count shows which source won.
+    let requests = |env_pages: Option<&str>| -> Result<u64, Box<dyn std::error::Error>> {
+        let server = feed_server::FeedServer::start(0, Duration::ZERO);
+        let url = server.url("/feed/1?paging=0;100");
+        fs::write(&explicit, format!("urls = [\"{url}\"]\nupwork_pages = 2"))?;
+        let mut cmd = cargo_bin_cmd!("storyship");
+        cmd.current_dir(dir.path())
+            .env("RUN_MODE", "custom")
+            .arg("--config")
+            .arg(&explicit)
+            .arg("--reload")
+            .arg("--db")
+            .arg(dir.path().join("config.db"));
+        // Settings in the developer's own environment would win over the files.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("STORYSHIP_") {
+                cmd.env_remove(name);
+            }
+        }
+        if let Some(pages) = env_pages {
+            cmd.env("STORYSHIP__UPWORK_PAGES", pages);
+        }
+        cmd.assert().success();
+        Ok(server.stats.requests.load(SeqCst))
+    };
+
+    for name in ["default", "custom", "local"] {
+        let file = cwd_config.join(format!("{name}.toml"));
+        fs::write(&file, "upwork_pages = 3")?;
+        assert_eq!(requests(None)?, 2, "config/{name} overrode --config");
+        fs::remove_file(&file)?;
+    }
+    assert_eq!(
+        requests(Some("1"))?,
+        1,
+        "environment must win over --config"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_offline_without_tty_makes_no_http_requests() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::Ordering::SeqCst;
     let server = feed_server::FeedServer::start(0, Duration::ZERO);

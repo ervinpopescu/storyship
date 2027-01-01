@@ -52,6 +52,9 @@ impl Default for ThemeConfig {
 
 impl AppConfig {
     /// Loads configuration from files and environment variables.
+    ///
+    /// Values from `custom_path` win over `config/*` files in the working directory.
+    /// Environment variables win over all files.
     pub fn new(custom_path: Option<&str>) -> Result<Self, ConfigError> {
         let app_name = "storyship";
         let config_name = "config";
@@ -67,9 +70,7 @@ impl AppConfig {
             .set_default("theme.selected_color", "blue")?
             .set_default("theme.high_contrast", false)?;
 
-        if let Some(path) = custom_path {
-            builder = builder.add_source(File::with_name(path));
-        } else {
+        if custom_path.is_none() {
             // Use confy to get the config path and ensure it exists
             if let Ok(path) = confy::get_configuration_file_path(app_name, Some(config_name)) {
                 if !path.exists() {
@@ -80,12 +81,19 @@ impl AppConfig {
             }
         }
 
-        let s = builder
+        builder = builder
             // Add configuration from file
             .add_source(File::with_name("config/default").required(false))
             .add_source(File::with_name(&format!("config/{}", run_mode)).required(false))
             // Add local overrides
-            .add_source(File::with_name("config/local").required(false))
+            .add_source(File::with_name("config/local").required(false));
+
+        // Later sources win, so an explicit file must follow the working directory files
+        if let Some(path) = custom_path {
+            builder = builder.add_source(File::with_name(path));
+        }
+
+        let s = builder
             // Add environment variables (prefixed with STORYSHIP_)
             .add_source(Environment::with_prefix("STORYSHIP").separator("__"))
             .build()?;
