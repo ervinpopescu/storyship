@@ -145,6 +145,18 @@ struct ItemBuf {
     base_url: Option<String>,
 }
 
+fn check_active(cancel: Option<&AtomicBool>, deadline: Option<Instant>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(anyhow!("feed parse cancelled"));
+    }
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return Err(anyhow!("feed parse timed out"));
+        }
+    }
+    Ok(())
+}
+
 /// Parses RSS 2.0, RSS 1.0 (RDF), or Atom XML bytes into a [`ParsedFeed`].
 pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
     parse_feed_with_options(bytes, None, None)
@@ -166,14 +178,7 @@ pub fn parse_feed_with_cancel(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<ParsedFeed> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(anyhow!("feed parse cancelled"));
-    }
-    if let Some(dl) = deadline {
-        if Instant::now() >= dl {
-            return Err(anyhow!("feed parse timed out"));
-        }
-    }
+    check_active(cancel, deadline)?;
 
     let mut reader = NsReader::from_reader(bytes);
     reader.config_mut().trim_text(false);
@@ -208,14 +213,7 @@ pub fn parse_feed_with_cancel(
     loop {
         events_seen += 1;
         if events_seen & 0x3f == 0 {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(anyhow!("feed parse cancelled"));
-            }
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    return Err(anyhow!("feed parse timed out"));
-                }
-            }
+            check_active(cancel, deadline)?;
         }
 
         let decoder = reader.decoder();
@@ -490,49 +488,26 @@ pub fn parse_feed_with_cancel(
                     }
                 }
             }
-            Ok((_, Event::Text(e))) => {
+            Ok((_, event @ (Event::Text(_) | Event::CData(_)))) => {
+                let decode = || {
+                    decoder
+                        .decode(&event)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&event))
+                };
                 if let Some(cap) = capture.as_mut() {
                     if cap.buf.len() < cap.limit {
-                        let decoded = decoder
-                            .decode(e.as_ref())
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                        let mut decoded = decode().into_owned();
                         if cap.is_xhtml {
-                            let unescaped = decode_html_entities(&decoded);
-                            let safe = sanitize_text(&unescaped, true);
-                            push_bounded(&mut cap.buf, &safe, cap.limit);
-                        } else {
-                            push_bounded(&mut cap.buf, &decoded, cap.limit);
+                            // CDATA content is literal, so only text has entities to decode.
+                            if matches!(event, Event::Text(_)) {
+                                decoded = decode_html_entities(&decoded).into_owned();
+                            }
+                            decoded = sanitize_text(&decoded, true);
                         }
+                        push_bounded(&mut cap.buf, &decoded, cap.limit);
                     }
                 } else if current_field.is_some() && text_buf.len() < text_limit {
-                    let decoded = decoder
-                        .decode(e.as_ref())
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
-                    push_bounded(&mut text_buf, &decoded, text_limit);
-                }
-            }
-            Ok((_, Event::CData(e))) => {
-                if let Some(cap) = capture.as_mut() {
-                    if cap.buf.len() < cap.limit {
-                        let decoded = decoder
-                            .decode(e.as_ref())
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
-                        if cap.is_xhtml {
-                            let safe = sanitize_text(&decoded, true);
-                            push_bounded(&mut cap.buf, &safe, cap.limit);
-                        } else {
-                            push_bounded(&mut cap.buf, &decoded, cap.limit);
-                        }
-                    }
-                } else if current_field.is_some() && text_buf.len() < text_limit {
-                    let decoded = decoder
-                        .decode(e.as_ref())
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
-                    push_bounded(&mut text_buf, &decoded, text_limit);
+                    push_bounded(&mut text_buf, &decode(), text_limit);
                 }
             }
             Ok((ns_res, Event::End(e))) => {
@@ -637,14 +612,7 @@ pub fn parse_feed_with_cancel(
                 }
 
                 if item_depth == Some(ending_depth) {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(anyhow!("feed parse cancelled"));
-                    }
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            return Err(anyhow!("feed parse timed out"));
-                        }
-                    }
+                    check_active(cancel, deadline)?;
                     if stories.len() < MAX_STORIES_PER_FEED && total_bytes < MAX_TOTAL_PARSED_BYTES
                     {
                         let active_base = item

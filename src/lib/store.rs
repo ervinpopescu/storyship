@@ -101,18 +101,11 @@ fn add_column_if_missing(
     if has_column(conn, table, column)? {
         return Ok(false);
     }
-    let mut attempt = 0usize;
-    loop {
-        match conn.execute(alter_sql, []) {
-            Ok(_) => return Ok(true),
-            Err(err) if is_duplicate_column_error(&err) => return Ok(false),
-            Err(err) if is_busy_error(&err) && attempt < WRITE_RETRY_BACKOFFS_MS.len() => {
-                std::thread::sleep(Duration::from_millis(WRITE_RETRY_BACKOFFS_MS[attempt]));
-                attempt += 1;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
+    retry_on_busy(|| match conn.execute(alter_sql, []) {
+        Ok(_) => Ok(true),
+        Err(err) if is_duplicate_column_error(&err) => Ok(false),
+        Err(err) => Err(err),
+    })
 }
 
 fn is_busy_error(err: &rusqlite::Error) -> bool {
@@ -638,11 +631,6 @@ impl Store {
         })
     }
 
-    /// Always preserves the caller's explicit feed-ID predicate (never widens scope on retry).
-    fn effective_scope<'a>(&self, feed_ids: Option<&'a [i64]>) -> Result<Option<&'a [i64]>> {
-        Ok(feed_ids)
-    }
-
     fn push_search_clause(q: &str, sql: &mut String, args: &mut Vec<Value>) {
         if q.is_ascii() {
             let pat = escape_like_pattern(q);
@@ -682,8 +670,7 @@ impl Store {
 
     /// Counts matching stories strictly scoped to `feed_ids` (`None` means entire DB).
     pub fn count_stories_in(&self, feed_ids: Option<&[i64]>, query: &str) -> Result<usize> {
-        let scope = self.effective_scope(feed_ids)?;
-        if matches!(scope, Some([])) {
+        if matches!(feed_ids, Some([])) {
             return Ok(0);
         }
         let q = query.trim();
@@ -692,13 +679,13 @@ impl Store {
 
         if q.is_empty() {
             sql.push_str("SELECT COUNT(*) FROM stories");
-            if let Some(ids) = scope {
+            if let Some(ids) = feed_ids {
                 sql.push_str(" WHERE ");
                 Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
             }
         } else {
             sql.push_str("SELECT COUNT(*) FROM stories WHERE ");
-            if let Some(ids) = scope {
+            if let Some(ids) = feed_ids {
                 Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
                 sql.push_str(" AND ");
             }
@@ -731,8 +718,7 @@ impl Store {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<StorySummary>> {
-        let scope = self.effective_scope(feed_ids)?;
-        if matches!(scope, Some([])) || limit == 0 {
+        if matches!(feed_ids, Some([])) || limit == 0 {
             return Ok(Vec::new());
         }
         let q = query.trim();
@@ -747,7 +733,7 @@ impl Store {
 
         if q.is_empty() {
             sql.push_str("SELECT id, feed_id, title, link, published_at, is_read FROM stories");
-            if let Some(ids) = scope {
+            if let Some(ids) = feed_ids {
                 // Keep the explicit scope filter, but steer SQLite onto idx_stories_pub
                 // instead of sorting all matching rows when scoping over most feeds.
                 let col = if ids.len() > 1 {
@@ -770,7 +756,7 @@ impl Store {
             sql.push_str(
                 "SELECT id, feed_id, title, link, published_at, is_read FROM stories WHERE ",
             );
-            if let Some(ids) = scope {
+            if let Some(ids) = feed_ids {
                 Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
                 sql.push_str(" AND ");
             }
@@ -806,8 +792,7 @@ impl Store {
         query: &str,
         story_id: i64,
     ) -> Result<Option<usize>> {
-        let scope = self.effective_scope(feed_ids)?;
-        if matches!(scope, Some([])) {
+        if matches!(feed_ids, Some([])) {
             return Ok(None);
         }
         let (pub_at, budget, feed_id) = if self.has_budget {
@@ -843,7 +828,7 @@ impl Store {
             };
             (p, None, f)
         };
-        if let Some(ids) = scope {
+        if let Some(ids) = feed_ids {
             if !ids.contains(&feed_id) {
                 return Ok(None);
             }
@@ -896,7 +881,7 @@ impl Store {
             sql.push_str(" AND ");
             Self::push_search_clause(q, &mut sql, &mut args);
         }
-        if let Some(ids) = scope {
+        if let Some(ids) = feed_ids {
             sql.push_str(" AND ");
             Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
         }
@@ -934,13 +919,12 @@ impl Store {
 
     /// Marks all unread stories strictly within `feed_ids` (`None` means entire DB) as read.
     pub fn mark_all_read_in(&self, feed_ids: Option<&[i64]>) -> Result<()> {
-        let scope = self.effective_scope(feed_ids)?;
-        if matches!(scope, Some([])) {
+        if matches!(feed_ids, Some([])) {
             return Ok(());
         }
         let mut sql = String::from("UPDATE stories SET is_read = 1 WHERE is_read = 0");
         let mut args: Vec<Value> = Vec::new();
-        if let Some(ids) = scope {
+        if let Some(ids) = feed_ids {
             sql.push_str(" AND ");
             Self::push_feed_filter(&mut sql, &mut args, "feed_id", ids);
         }

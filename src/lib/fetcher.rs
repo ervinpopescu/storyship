@@ -389,6 +389,16 @@ pub async fn refresh_urls(
     run_refresh_urls(db_path, urls, config, None, RefreshCancel::new()).await
 }
 
+fn commit_failure(total: usize, message: String) -> FetchSummary {
+    FetchSummary {
+        completed: total,
+        total,
+        commit_errors: total,
+        commit_error_message: Some(message),
+        ..Default::default()
+    }
+}
+
 async fn run_refresh_urls(
     db_path: PathBuf,
     urls: Vec<String>,
@@ -417,22 +427,10 @@ async fn run_refresh_urls(
     {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
-            return FetchSummary {
-                completed: total,
-                total,
-                commit_errors: total,
-                commit_error_message: Some(e.to_string()),
-                ..Default::default()
-            };
+            return commit_failure(total, e.to_string());
         }
         Err(e) => {
-            return FetchSummary {
-                completed: total,
-                total,
-                commit_errors: total,
-                commit_error_message: Some(format!("feed registration task failed: {e}")),
-                ..Default::default()
-            };
+            return commit_failure(total, format!("feed registration task failed: {e}"));
         }
     };
     run_refresh(db_path, targets, config, events_tx, cancel).await
@@ -533,22 +531,10 @@ async fn run_refresh(
         Ok(Ok(map)) => map,
         Ok(Err(e)) => {
             log::error!("failed to allocate refresh generations: {e}");
-            return FetchSummary {
-                completed: total,
-                total,
-                commit_errors: total,
-                commit_error_message: Some(e.to_string()),
-                ..Default::default()
-            };
+            return commit_failure(total, e.to_string());
         }
         Err(e) => {
-            return FetchSummary {
-                completed: total,
-                total,
-                commit_errors: total,
-                commit_error_message: Some(format!("generation task failed: {e}")),
-                ..Default::default()
-            };
+            return commit_failure(total, format!("generation task failed: {e}"));
         }
     };
     if cancel.is_cancelled() {
@@ -987,13 +973,7 @@ fn writer_loop(
         Ok(s) => s,
         Err(e) => {
             log::error!("writer failed to open store: {e}");
-            return FetchSummary {
-                completed: total,
-                total,
-                commit_errors: total,
-                commit_error_message: Some(e.to_string()),
-                ..Default::default()
-            };
+            return commit_failure(total, e.to_string());
         }
     };
 

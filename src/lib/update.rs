@@ -107,14 +107,7 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
             app.auto_scroll = false;
             match app.active_pane {
                 ActivePane::Feeds => {
-                    let total_feeds = app.feed_count() + 1;
-                    if app.selected_feed == 0 {
-                        app.selected_feed = total_feeds - 1;
-                    } else {
-                        app.selected_feed -= 1;
-                    }
-                    app.feed_list_state.select(Some(app.selected_feed));
-                    app.update_filter();
+                    select_previous_feed(app);
                 }
                 ActivePane::Items => app.decrement_index(),
             }
@@ -178,6 +171,13 @@ pub fn update_on_key(app: &mut App, key_event: KeyEvent, _height: u16) {
     }
 }
 
+fn select_previous_feed(app: &mut App) {
+    // Index 0 is "all feeds", so the last index equals the feed count.
+    app.selected_feed = app.selected_feed.checked_sub(1).unwrap_or(app.feed_count());
+    app.feed_list_state.select(Some(app.selected_feed));
+    app.update_filter();
+}
+
 /// Update program on mouse input events
 pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, height: u16) {
     if app.show_help {
@@ -208,14 +208,7 @@ pub fn update_on_mouse(app: &mut App, mouse_event: MouseEvent, width: u16, heigh
             let rects = layout_rects(app, Rect::new(0, 0, width, height));
 
             if mouse_event.column < rects.feeds.right() {
-                let total_feeds = app.feed_count() + 1;
-                if app.selected_feed == 0 {
-                    app.selected_feed = total_feeds - 1;
-                } else {
-                    app.selected_feed -= 1;
-                }
-                app.feed_list_state.select(Some(app.selected_feed));
-                app.update_filter();
+                select_previous_feed(app);
             } else if mouse_event.column < rects.items_column.right() {
                 app.decrement_index();
             } else {
