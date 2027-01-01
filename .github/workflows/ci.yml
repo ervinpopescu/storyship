@@ -31,7 +31,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check formatting
         run: cargo fmt --check
-      # Omit -D warnings until the 2 pre-existing warnings in src/lib/channel.rs are addressed.
       - name: Lint with clippy
         run: cargo clippy --locked --all-targets
       - name: Run tests
