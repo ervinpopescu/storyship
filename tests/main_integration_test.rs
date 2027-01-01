@@ -22,6 +22,10 @@ fn test_main_without_args_fails() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     cargo_bin_cmd!("storyship")
         .current_dir(dir.path())
+        // Without --config, the program reads the configuration in the home directory.
+        .env("HOME", dir.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
         .assert()
         .failure()
         .stderr(predicate::str::contains("No feed sources provided."));
